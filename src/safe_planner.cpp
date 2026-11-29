@@ -124,6 +124,7 @@ bool SafePlanner::lineClear(Vec2 a, Vec2 b) const {
 // Returns the direct line if it is clear; otherwise runs A* around the hard no-fly zone and
 // applies string-pulling. Returns an EMPTY vector when no safe path exists (see header).
 std::vector<Vec2> SafePlanner::leg(Vec2 a, Vec2 b) {
+    lastExpansions_ = 0;
     // Fast path: direct line of sight is clear
     if (lineClear(a, b)) return { b };
 
@@ -189,6 +190,7 @@ std::vector<Vec2> SafePlanner::leg(Vec2 a, Vec2 b) {
     }
 
     bool reached = false;
+    long expanded = 0;
     while (queued > 0) {
         const int u = pop();
 
@@ -197,6 +199,14 @@ std::vector<Vec2> SafePlanner::leg(Vec2 a, Vec2 b) {
         nu.closedStamp = search_;
 
         if (u == t) { reached = true; break; }    // Goal reached
+
+        // Cut-off goal: when the goal is unreachable, A* only finds out once it has expanded every cell it can
+        // reach, which from open country is most of the map (over 100 ms on a 1200 x 1000 grid), and a drone
+        // re-routing tries up to 8 waypoints. So a search that is still going after COMPONENT_CHECK_AFTER
+        // expansions asks whether start and goal are in the same piece of flyable space at all, and stops if
+        // not. That gives the same empty result the full search would have, sooner; a reachable goal carries on
+        // exactly as before. Short searches (nearly all of them) never ask, so never pay for the labelling.
+        if (++expanded == COMPONENT_CHECK_AFTER && !sameFlyableComponent(s, t)) break;
 
         const int ux = u % GRID_WIDTH, uy = u / GRID_WIDTH;
         const int fu = (uy + 1) * FLY_W + (ux + 1);   // u in the padded bitmap
@@ -224,6 +234,8 @@ std::vector<Vec2> SafePlanner::leg(Vec2 a, Vec2 b) {
             }
         }
     }
+
+    lastExpansions_ = expanded;
 
     // Empty the buckets for the next search (entries are left when the goal is reached early)
     for (size_t k = 0; k <= highest && k < buckets_.size(); ++k) buckets_[k].clear();
@@ -253,6 +265,91 @@ std::vector<Vec2> SafePlanner::leg(Vec2 a, Vec2 b) {
         i = j;
     }
     return out;
+}
+
+// ----------------------------------------------------------------------------
+// Connected Pieces of Flyable Space
+// ----------------------------------------------------------------------------
+// Which cells can A* reach from a given cell? It moves between flyable cells, orthogonally, or diagonally only
+// when both orthogonal cells it squeezes past are flyable too (no corner cutting). Such a diagonal step can
+// always be made as two orthogonal steps through one of those cells instead, so A* reaches exactly the cells
+// joined to the start by orthogonal steps through flyable cells: its 4-connected component of the bitmap.
+//
+// The components are labelled run by run rather than cell by cell. Each row splits into maximal runs of
+// flyable cells; a run touches a run in the row above when they share a column (4-connectivity), and touching
+// runs are joined with union-find. Rows only have a few runs, and outside the live field's window every cell is
+// flyable (refreshFlyable keeps it so), so only the window's bytes are read: a row outside it is one whole run,
+// and a row through it is read only between the window's edges. Rebuilt when fly_ has changed since the last
+// labelling and a search asks (test flyable_components_match_a_flood_fill).
+void SafePlanner::refreshComponents() {
+    refreshFlyable();
+    if (compBuilt_ && compVersion_ == flyVersion_) return;   // Bitmap unchanged since the last labelling
+    runX0_.clear(); runX1_.clear(); runParent_.clear();
+    rowFirstRun_.assign(GRID_HEIGHT + 1, 0);
+    const GridRect& w = flyWin_;
+    const bool winEmpty = w.empty();
+    for (int y = 0; y < GRID_HEIGHT; ++y) {
+        const int first = static_cast<int>(runX0_.size());
+        rowFirstRun_[y] = first;
+        auto emit = [&](int x0, int x1) {
+            runX0_.push_back(x0); runX1_.push_back(x1);
+            runParent_.push_back(static_cast<int>(runParent_.size()));
+        };
+        if (winEmpty || y < w.y0 || y >= w.y1) {
+            emit(0, GRID_WIDTH);                        // Whole row flyable
+        }
+        else {
+            const std::uint8_t* row = fly_.data() + (y + 1) * FLY_W + 1;
+            int start = w.x0 > 0 ? 0 : -1;               // A run open from the left of the window (all flyable)
+            for (int x = w.x0; x < w.x1; ++x) {
+                if (row[x]) { if (start < 0) start = x; }
+                else if (start >= 0) { emit(start, x); start = -1; }
+            }
+            if (w.x1 < GRID_WIDTH && start < 0) start = w.x1;   // Right of the window: flyable to the edge
+            if (start >= 0) emit(start, GRID_WIDTH);
+        }
+        // Join this row's runs to the touching runs of the row above (two pointers, both in x order)
+        if (y > 0) {
+            int i = rowFirstRun_[y - 1], j = first;
+            const int iEnd = first, jEnd = static_cast<int>(runX0_.size());
+            while (i < iEnd && j < jEnd) {
+                if (runX0_[i] < runX1_[j] && runX0_[j] < runX1_[i]) {   // Share at least one column
+                    const int ri = findRoot(i), rj = findRoot(j);
+                    if (ri != rj) runParent_[std::max(ri, rj)] = std::min(ri, rj);
+                }
+                if (runX1_[i] < runX1_[j]) ++i; else ++j;   // Drop whichever run ends first
+            }
+        }
+    }
+    rowFirstRun_[GRID_HEIGHT] = static_cast<int>(runX0_.size());
+    compBuilt_ = true;
+    compVersion_ = flyVersion_;
+}
+
+// Union-find root of run r, halving the path on the way (every other run points to its grandparent)
+int SafePlanner::findRoot(int r) {
+    while (runParent_[r] != r) {
+        runParent_[r] = runParent_[runParent_[r]];
+        r = runParent_[r];
+    }
+    return r;
+}
+
+// The run holding cell, found by binary search among its row's runs (-1 if the cell is not flyable)
+int SafePlanner::runOf(int cell) const {
+    const int x = cell % GRID_WIDTH, y = cell / GRID_WIDTH;
+    const auto first = runX0_.begin() + rowFirstRun_[y], last = runX0_.begin() + rowFirstRun_[y + 1];
+    const auto it = std::upper_bound(first, last, x);   // First run starting after x
+    if (it == first) return -1;
+    const int r = static_cast<int>(it - runX0_.begin()) - 1;
+    return x < runX1_[r] ? r : -1;
+}
+
+bool SafePlanner::sameFlyableComponent(int a, int b) {
+    refreshComponents();
+    const int ra = runOf(a), rb = runOf(b);
+    if (ra < 0 || rb < 0) return false;   // Not flyable: A* can't stand there
+    return findRoot(ra) == findRoot(rb);
 }
 
 // ----------------------------------------------------------------------------

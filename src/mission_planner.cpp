@@ -362,6 +362,15 @@ MissionPlan planMission(const DistanceTransform& liveEdt, const DistanceTransfor
         plan.label.assign(N, -1);
         plan.zone.assign(N, 0);
     }
+    // The recycled plan's zone cell lists: only their memory is reused (emptied here, refilled in Step 1). The
+    // recycled plan then no longer has a classification a later re-plan could reuse.
+    if (old) {
+        plan.bandCells.swap(old->bandCells);
+        plan.outerCells.swap(old->outerCells);
+        old->zonePerimVersion = 0;
+    }
+    plan.bandCells.clear();
+    plan.outerCells.clear();
     plan.sweepRoutes.assign(numSweep, {});
     plan.sectorDrone = fleet.ids;   // Until sectors are made (empty search area: each drone keeps an empty one)
 
@@ -369,41 +378,102 @@ MissionPlan planMission(const DistanceTransform& liveEdt, const DistanceTransfor
     // Step 1: Classify Grid Cells into Inner, Outer, or Invalid Zones
     // ------------------------------------------------------------------------
     std::vector<std::uint8_t>& zone = plan.zone;
-    bool anyCells = false;     // Any surveyable cell at all (inner band or outer zone)
     // Inner-band cells (zone 1), in scan order. Their count lets the ownership map skip its final scan, and the
     // list lets sector matching visit just these cells instead of the whole window (Step 5)
-    std::vector<int> band;
-    std::vector<int> outer;    // Outer-zone cells (the ACO region), in scan order: the only cells the Voronoi splits
+    std::vector<int>& band = plan.bandCells;
+    std::vector<int>& outer = plan.outerCells;   // Outer-zone cells (the ACO region), in scan order: the only
+                                                 // cells the Voronoi splits
+    const MissionPlan* prev = fleet.previous;
+
+    // The zone of one cell (zone is 0 there beforehand), added to the end of its list. Called in increasing
+    // cell order, so the lists stay in scan order.
+    auto classify = [&](int i) {
+        // Exclude cells inside the no-fly standoff zone around the active fire
+        if (liveEdt.squaredDistance(i) < NO_FLY_SQ) return;
+
+        // Categorize valid cells based on squared distance from committed perimeter
+        const double d2 = perimEdt.squaredDistance(i);
+        if (d2 < innerHi) {
+            zone[i] = 1; // Inner zone cell (swept by lanes, not split into Voronoi regions)
+            band.push_back(i);
+        }
+        else if (d2 < outerHi) {
+            zone[i] = 2; // Outer zone cell (ACO region)
+            outer.push_back(i);
+        }
+        // else: beyond max search boundary
+    };
 
     // Only the perimeter transform's window can hold search-area cells: outside it every cell reads INF (for
     // the Perimeter's transform, more than SEARCH_DISTANCE + 1 from the committed fire), so beyond outerHi.
     // Scanning just the window, row by row, finds the same cells in the same order as scanning the whole grid.
     const GridRect win = perimEdt.window();
+    const GridRect liveWin = liveEdt.window();
     plan.bounds = win;
-    for (int y = win.y0; y < win.y1; ++y) {
-        for (int i = y * GRID_WIDTH + win.x0, end = y * GRID_WIDTH + win.x1; i < end; ++i) {
-            // Exclude cells inside the no-fly standoff zone around the active fire
-            if (liveEdt.squaredDistance(i) < NO_FLY_SQ) continue;
 
-            // Categorize valid cells based on squared distance from committed perimeter
-            const double d2 = perimEdt.squaredDistance(i);
-            if (d2 < innerHi) {
-                zone[i] = 1; // Inner zone cell (swept by lanes, not split into Voronoi regions)
-                band.push_back(i);
+    // Reuse the previous plan's zones while the perimeter holds. A cell's zone depends only on its two distances.
+    // The committed-perimeter field is the very same one (same version), so only the live field can have changed,
+    // and only inside its window now or its window then: everywhere else it read INF both times (no say in the
+    // zone). So the zones are copied, and only the cells in the union of the two live windows are classified
+    // again. The cell lists are put together row by row, in the same scan order: the previous plan's entries
+    // before and after the re-classified stretch of a row, and the stretch's new entries between them. The
+    // result is exactly what a scan of the whole window gives (test zone_reuse_matches_full_classification).
+    // (Like the perimeter-line reuse in Step 4, this also needs the caller's word that the perimeter is unchanged,
+    // as the version alone can't tell two different fields apart.)
+    const bool reuseZones = fleet.perimeterUnchanged && prev && prev->zonePerimVersion != 0
+        && prev->zonePerimVersion == perimEdt.version() && prev->zone.size() == static_cast<size_t>(N)
+        && prev->bounds.x0 == win.x0 && prev->bounds.y0 == win.y0
+        && prev->bounds.x1 == win.x1 && prev->bounds.y1 == win.y1;
+    if (reuseZones) {
+        // Cells to classify again: the live windows now and then, clipped to the perimeter window
+        GridRect dirty = liveWin.unite(prev->zoneLiveWindow);
+        dirty.x0 = std::max(dirty.x0, win.x0); dirty.x1 = std::min(dirty.x1, win.x1);
+        dirty.y0 = std::max(dirty.y0, win.y0); dirty.y1 = std::min(dirty.y1, win.y1);
+
+        // Zones: the previous plan's, row by row over the window (they are 0 outside it in both plans)
+        for (int y = win.y0; y < win.y1; ++y) {
+            const size_t from = static_cast<size_t>(y) * GRID_WIDTH + win.x0, to = static_cast<size_t>(y) * GRID_WIDTH + win.x1;
+            std::copy(prev->zone.begin() + from, prev->zone.begin() + to, zone.begin() + from);
+        }
+
+        // Lists: copy the previous entries below `limit` (from position p on), or skip them
+        const std::vector<int>& prevBand = prev->bandCells;
+        const std::vector<int>& prevOuter = prev->outerCells;
+        size_t pb = 0, po = 0;
+        auto copyBelow = [](const std::vector<int>& from, size_t& p, std::vector<int>& to, int limit) {
+            const size_t q = std::lower_bound(from.begin() + p, from.end(), limit) - from.begin();
+            to.insert(to.end(), from.begin() + p, from.begin() + q);
+            p = q;
+        };
+        auto skipBelow = [](const std::vector<int>& from, size_t& p, int limit) {
+            p = std::lower_bound(from.begin() + p, from.end(), limit) - from.begin();
+        };
+        if (!dirty.empty()) {
+            for (int y = dirty.y0; y < dirty.y1; ++y) {
+                const int a = y * GRID_WIDTH + dirty.x0, b = y * GRID_WIDTH + dirty.x1;   // Stretch [a, b)
+                copyBelow(prevBand, pb, band, a);     // Everything before the stretch, unchanged
+                copyBelow(prevOuter, po, outer, a);
+                skipBelow(prevBand, pb, b);           // The stretch's old entries, replaced below
+                skipBelow(prevOuter, po, b);
+                for (int i = a; i < b; ++i) {
+                    zone[i] = 0;
+                    classify(i);
+                }
             }
-            else if (d2 < outerHi) {
-                zone[i] = 2; // Outer zone cell (ACO region)
-                outer.push_back(i);
-            }
-            else {
-                continue;    // Beyond max search boundary
-            }
-            anyCells = true;
+        }
+        copyBelow(prevBand, pb, band, N);             // Everything after the last stretch
+        copyBelow(prevOuter, po, outer, N);
+    }
+    else {
+        for (int y = win.y0; y < win.y1; ++y) {
+            for (int i = y * GRID_WIDTH + win.x0, end = y * GRID_WIDTH + win.x1; i < end; ++i) classify(i);
         }
     }
+    plan.zonePerimVersion = perimEdt.version();
+    plan.zoneLiveWindow = liveWin;
 
-    // Return empty plan if no surveyable cells exist
-    if (!anyCells) return plan;
+    // Return empty plan if no surveyable cells exist (inner band or outer zone)
+    if (band.empty() && outer.empty()) return plan;
 
     // ------------------------------------------------------------------------
     // Step 2a: Keep the ACO side of the previous plan while the perimeter holds
@@ -415,7 +485,6 @@ MissionPlan planMission(const DistanceTransform& liveEdt, const DistanceTransfor
     // routing stays put. Rebuilding them would give the same result (same cells, same seed); carrying them
     // over skips the Voronoi and the ant colony, and guarantees the tour holds. Every outer cell must have been
     // labelled in the previous plan; if not (e.g. a caller set the flag wrongly) the regions are rebuilt.
-    const MissionPlan* prev = fleet.previous;
     plan.acoKept = fleet.perimeterUnchanged && prev && !prev->regions.empty()
                    && prev->label.size() == static_cast<size_t>(N);
     if (plan.acoKept) {

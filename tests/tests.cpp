@@ -694,6 +694,155 @@ TEST(astar_matches_original_planner) {
     CHECK(detours > 50);   // The legs really exercise A*
 }
 
+// ----------------------------------------------------------------------------
+// Fire masks with pockets of flyable space cut off by fire, for the component tests below: a ring with a
+// flyable hole, a ring touching the grid edge (so the outside is split along the edge too), two rings side by
+// side, and a C shape whose gap is just wide enough (or not) for A* to get through.
+namespace {
+    std::vector<std::uint8_t> ringFire(int cx, int cy, int rIn, int rOut) {
+        std::vector<std::uint8_t> m(N, 0);
+        for (int y = 0; y < GRID_HEIGHT; ++y)
+            for (int x = 0; x < GRID_WIDTH; ++x) {
+                const int r2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                if (r2 >= rIn * rIn && r2 <= rOut * rOut) m[at(x, y)] = 1;
+            }
+        return m;
+    }
+    std::vector<std::vector<std::uint8_t>> pocketFires() {
+        std::vector<std::vector<std::uint8_t>> fires;
+        fires.push_back(ringFire(CX, CY, 28, 32));                   // Flyable hole in the middle
+        fires.push_back(ringFire(20, CY, 30, 34));                   // Ring cut by the left edge
+        auto two = ringFire(CX - 100, CY, 30, 34);
+        const auto other = ringFire(CX + 100, CY + 20, 40, 45);
+        for (int i = 0; i < N; ++i) two[i] |= other[i];
+        fires.push_back(two);
+        for (int gap : { 6, 30 }) {                                  // C shapes: gap closed / open after standoff
+            auto c = ringFire(CX, CY, 40, 44);
+            for (int y = CY - gap / 2; y <= CY + gap / 2; ++y)
+                for (int x = CX + 30; x <= CX + 50; ++x) c[at(x, y)] = 0;
+            fires.push_back(c);
+        }
+        // Scattered spot fires: their no-fly discs leave a maze of small pockets, including pockets that touch
+        // only corner to corner (A* can't squeeze through those, so they must count as separate pieces)
+        std::vector<std::uint8_t> spots(N, 0);
+        std::mt19937 rng(7);
+        std::uniform_int_distribution<int> off(-150, 150);
+        for (int k = 0; k < 700; ++k) spots[at(CX + off(rng), CY + off(rng))] = 1;
+        fires.push_back(spots);
+        return fires;
+    }
+}
+
+// SafePlanner::sameFlyableComponent labels runs of flyable cells instead of flooding cells. It must say "same
+// piece" exactly when a brute-force flood with A*'s own moves (8 directions, no corner cutting, through cells
+// that pass cellOk) gets from one cell to the other. Checked on the pocket fires, with the app's range-limited
+// incremental live field (small window, so the margins outside it are labelled without being read) and the
+// whole-grid field, for random pairs of cells and for pairs inside, outside and across each pocket.
+TEST(flyable_components_match_a_flood_fill) {
+    std::mt19937 rng(11);
+    std::uniform_int_distribution<int> cell(0, N - 1);
+    long long pairs = 0, sameCount = 0, wrong = 0;
+    for (const bool limited : { true, false }) {
+        for (const auto& fire : pocketFires()) {
+            DistanceTransform live = limited
+                ? DistanceTransform(GRID_WIDTH, GRID_HEIGHT, LIVE_EDT_RANGE, DistanceTransform::Mode::IncrementalClamped)
+                : DistanceTransform(GRID_WIDTH, GRID_HEIGHT);
+            live.compute(fire);
+            SafePlanner sp(live);
+            // Brute force: label every flyable cell by flooding with A*'s moves
+            std::vector<int> label(N, -1);
+            int labels = 0;
+            for (int start = 0; start < N; ++start) {
+                if (label[start] >= 0 || !sp.cellOk(start % GRID_WIDTH, start / GRID_WIDTH)) continue;
+                std::vector<int> stack{ start };
+                label[start] = labels;
+                while (!stack.empty()) {
+                    const int c = stack.back(); stack.pop_back();
+                    const int cx = c % GRID_WIDTH, cy = c / GRID_WIDTH;
+                    for (int d = 0; d < NUM_DIRS; ++d) {
+                        const int nx = cx + DX[d], ny = cy + DY[d];
+                        if (!sp.cellOk(nx, ny)) continue;
+                        if (DX[d] != 0 && DY[d] != 0 && (!sp.cellOk(cx + DX[d], cy) || !sp.cellOk(cx, cy + DY[d]))) continue;
+                        const int v = ny * GRID_WIDTH + nx;
+                        if (label[v] >= 0) continue;
+                        label[v] = labels;
+                        stack.push_back(v);
+                    }
+                }
+                ++labels;
+            }
+            // Pairs: random flyable cells, plus cells picked near each pocket so "different piece" comes up often
+            std::vector<int> picks;
+            while (picks.size() < 300) { const int c = cell(rng); if (label[c] >= 0) picks.push_back(c); }
+            std::uniform_int_distribution<int> near(-150, 150);   // And among the spot fires' pockets
+            while (picks.size() < 600) {
+                const int c = at(CX + near(rng), CY + near(rng));
+                if (label[c] >= 0) picks.push_back(c);
+            }
+            for (int dx = -60; dx <= 60; dx += 3)
+                for (const int cx : { CX, CX - 100, CX + 100, 20 })
+                    if (cx + dx >= 0 && cx + dx < GRID_WIDTH && label[at(cx + dx, CY)] >= 0) picks.push_back(at(cx + dx, CY));
+            for (size_t i = 0; i < picks.size(); ++i)
+                for (size_t j = i + 1; j < picks.size(); j += 7) {
+                    const bool expect = label[picks[i]] == label[picks[j]];
+                    wrong += sp.sameFlyableComponent(picks[i], picks[j]) != expect;
+                    sameCount += expect;
+                    ++pairs;
+                }
+            // A cell in the no-fly zone is in no piece at all
+            CHECK(!sp.sameFlyableComponent(at(CX, CY + 42), at(CX, CY + 42)) || label[at(CX, CY + 42)] >= 0);
+        }
+    }
+    std::printf("  (%lld pairs, %lld in the same piece, %lld wrong)\n", pairs, sameCount, wrong);
+    CHECK(wrong == 0);
+    CHECK(sameCount > 0 && sameCount < pairs);   // Both answers really came up
+}
+
+// A search for a goal cut off by fire now stops after SafePlanner::COMPONENT_CHECK_AFTER expansions instead of
+// flooding the map. Every leg must still be exactly the original planner's (empty where it was empty, the same
+// detour otherwise, including long detours that run past the check), and the cut-off ones must stop early.
+// Also run after the fire grows, so the labels have to follow the bitmap.
+TEST(astar_gives_up_early_on_cut_off_goals_with_the_same_legs) {
+    std::mt19937 rng(23);
+    std::uniform_real_distribution<float> px(1.0f, GRID_WIDTH - 1.0f), py(1.0f, GRID_HEIGHT - 1.0f);
+    int legs = 0, cutOff = 0, longDetours = 0, different = 0, stoppedLate = 0;
+    for (const bool limited : { true, false }) {
+        DistanceTransform live = limited
+            ? DistanceTransform(GRID_WIDTH, GRID_HEIGHT, LIVE_EDT_RANGE, DistanceTransform::Mode::IncrementalClamped)
+            : DistanceTransform(GRID_WIDTH, GRID_HEIGHT);
+        SafePlanner fast(live);                  // The same planner throughout, so labels must be refreshed
+        ref::OriginalPlanner original(live);
+        std::vector<std::uint8_t> grown(N, 0);   // The incremental field needs a fire that only grows
+        for (const auto& fire : pocketFires()) {
+            std::vector<std::uint8_t> f = fire;
+            if (limited) { for (int i = 0; i < N; ++i) grown[i] |= fire[i]; f = grown; }
+            live.compute(f);
+            // (Kept short: the original planner floods most of the map for every cut-off goal, ~0.2 s each)
+            for (int k = 0; k < 10; ++k) {
+                // Goals: every fourth one at the centre of a pocket (cut off unless the C is open), the rest random
+                const Vec2 a(px(rng), py(rng));
+                const Vec2 b = k % 4 == 0 ? Vec2(CX + 0.5f, CY + 0.5f) : Vec2(px(rng), py(rng));
+                const std::vector<Vec2> p = fast.leg(a, b), q = original.leg(a, b);
+                bool same = p.size() == q.size();
+                for (size_t i = 0; same && i < p.size(); ++i) same = p[i].x == q[i].x && p[i].y == q[i].y;
+                different += !same;
+                if (q.empty() && fast.lastSearchExpansions() > 0) {
+                    ++cutOff;
+                    stoppedLate += fast.lastSearchExpansions() > SafePlanner::COMPONENT_CHECK_AFTER;
+                }
+                longDetours += !q.empty() && fast.lastSearchExpansions() > SafePlanner::COMPONENT_CHECK_AFTER;
+                ++legs;
+            }
+        }
+    }
+    std::printf("  (%d legs, %d cut off, %d long detours past the check; %d differ, %d cut-off searches ran on)\n",
+                legs, cutOff, longDetours, different, stoppedLate);
+    CHECK(different == 0);
+    CHECK(cutOff > 5);         // Cut-off goals really came up...
+    CHECK(stoppedLate == 0);   // ...and every one stopped at the check
+    CHECK(longDetours > 0);    // Reachable goals beyond the check still found the same way
+}
+
 // lineClear skips samples that the distance field proves are clear (see SafePlanner::lineClear). It must give
 // exactly the answer of the original loop that tests every sample (ref::OriginalPlanner::lineClear), for every
 // kind of field a planner can be given: the app's incremental clamped live field (also after the fire grows, so
@@ -3845,6 +3994,91 @@ TEST(perimeter_line_reused_only_while_the_perimeter_holds) {
     CHECK(moved.perimeterLoopsVersion == perim.distance().version());
     std::printf("  (%zu-point line reused; plan identical to a fresh trace; moved perimeter traced afresh)\n",
                 traced.empty() ? size_t(0) : traced[0].size());
+}
+
+// While the perimeter holds, Step 1 of planMission copies the previous plan's zones and re-classifies only the
+// cells inside the live field's window (now or at the previous plan). The zones, the band and outer cell lists
+// and everything planned from them must be exactly what classifying the whole window gives. Checked on a chain
+// of re-plans (each reusing the one before, the way the controller does, with recycled buffers) as the fire
+// grows inside the perimeter with the app's incremental live field, and with a range-limited exact live field
+// whose fire moves about inside the perimeter, so the live window shifts and shrinks as well as grows.
+TEST(zone_reuse_matches_full_classification) {
+    auto samePoints = [](const std::vector<Vec2>& a, const std::vector<Vec2>& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) if (a[i].x != b[i].x || a[i].y != b[i].y) return false;
+        return true;
+    };
+    auto fleetAfter = [](const MissionPlan* prev, MissionPlan* recycle) {
+        SweepFleet fleet;
+        for (int i = 0; i < SWEEP_DRONES; ++i) { fleet.ids.push_back(i); fleet.positions.push_back(Vec2(0.5f, GRID_HEIGHT - 0.5f)); }
+        fleet.previous = prev;
+        fleet.perimeterUnchanged = prev != nullptr;
+        fleet.recycle = recycle;
+        return fleet;
+    };
+    int replans = 0, differences = 0;
+    long long dirtyCells = 0, windowCells = 0;
+    for (const bool incremental : { true, false }) {
+        // The committed perimeter stays that of a large fire; the live fires all lie inside it
+        const std::vector<std::uint8_t> committed = discFire(CX, CY, 80);
+        Perimeter perim(committed);
+        DistanceTransform live = incremental
+            ? DistanceTransform(GRID_WIDTH, GRID_HEIGHT, LIVE_EDT_RANGE, DistanceTransform::Mode::IncrementalClamped)
+            : DistanceTransform(GRID_WIDTH, GRID_HEIGHT, LIVE_EDT_RANGE);
+        // Live fires: growing discs (incremental), or discs and a bay wandering about (exact)
+        std::vector<std::vector<std::uint8_t>> fires;
+        if (incremental) {
+            for (int r : { 10, 20, 35, 50, 70 }) fires.push_back(discFire(CX - 5, CY + 3, r));
+        }
+        else {
+            fires = { discFire(CX - 40, CY - 30, 25), discFire(CX + 45, CY + 20, 30), discFire(CX, CY, 15),
+                      discFire(CX - 10, CY + 40, 35), discFire(CX + 30, CY - 35, 20) };
+        }
+        MissionPlan prev, spare;
+        bool havePrev = false;
+        for (const auto& fire : fires) {
+            live.compute(fire);
+            SafePlanner sp(live);
+            // Reusing: previous plan's zones, recycled buffers (as MissionController does)
+            std::mt19937 rngA(2024);
+            MissionPlan reused = planMission(live, perim.distance(), sp, rngA, fleetAfter(havePrev ? &prev : nullptr, &spare));
+            // Reference: the same previous plan, but marked as having no classification to reuse
+            MissionPlan noZones = prev;
+            noZones.zonePerimVersion = 0;
+            std::mt19937 rngB(2024);
+            const MissionPlan full = planMission(live, perim.distance(), sp, rngB, fleetAfter(havePrev ? &noZones : nullptr, nullptr));
+
+            differences += reused.zone != full.zone;
+            differences += reused.bandCells != full.bandCells;
+            differences += reused.outerCells != full.outerCells;
+            differences += reused.label != full.label;
+            differences += reused.owner != full.owner;
+            differences += reused.sectorDrone != full.sectorDrone;
+            differences += !sameLanes(reused.lanes, full.lanes);
+            differences += !samePoints(reused.acoTour, full.acoTour);
+            differences += reused.sweepRoutes.size() != full.sweepRoutes.size();
+            for (size_t r = 0; r < std::min(reused.sweepRoutes.size(), full.sweepRoutes.size()); ++r)
+                differences += !samePoints(reused.sweepRoutes[r], full.sweepRoutes[r]);
+            // The lists really are the zone map's cells in scan order
+            int listed = 0;
+            for (int i = 0; i < N; ++i) listed += full.zone[i] != 0;
+            CHECK(listed == static_cast<int>(full.bandCells.size() + full.outerCells.size()));
+            CHECK(std::is_sorted(full.bandCells.begin(), full.bandCells.end()));
+            if (havePrev) {
+                const GridRect d = live.window().unite(prev.zoneLiveWindow), w = reused.bounds;
+                dirtyCells += static_cast<long long>(d.x1 - d.x0) * (d.y1 - d.y0);
+                windowCells += static_cast<long long>(w.x1 - w.x0) * (w.y1 - w.y0);
+            }
+            ++replans;
+            spare = std::move(prev);
+            prev = std::move(reused);
+            havePrev = true;
+        }
+    }
+    std::printf("  (%d re-plans, %d differences; re-classified %.0f %% of the window's cells)\n", replans, differences,
+                windowCells > 0 ? 100.0 * dirtyCells / windowCells : 0.0);
+    CHECK(differences == 0);
+    CHECK(windowCells > 0 && dirtyCells < windowCells);   // The reuse really skipped cells
 }
 
 // The ACO count follows the one-drone loop time: each point is revisited within ACO_REVISIT_S
