@@ -2922,6 +2922,91 @@ TEST(owner_map_using_zone_matches_and_restores_zone) {
     CHECK(compared > 100000);
 }
 
+// 2026-11-30: when the area lies inside the grid, buildOwnerMapUsingZone sets the ring of cells just outside it
+// to "not band" during the flood (so no cell needs a bounds test) and puts the ring back afterwards; an area
+// touching the grid's edge keeps the bounds-tested loop. The areas here are cut so the band runs right through
+// their edges (band cells sit in the ring itself, and must be neither claimed nor left changed), one cell either
+// side of the grid's edge on every side, plus the whole grid and very thin areas (one row or column). For each:
+//  - every flooded cell has exactly the sector the original flood (ref::ownerSeedAndFlood) gives it;
+//  - nothing outside the area is written;
+//  - the zone map, ring included, is exactly as it was on entry.
+TEST(owner_map_guard_ring_matches_original_flood) {
+    long long compared = 0, differ = 0, zoneChanged = 0, ringBand = 0;
+    int guardedCases = 0, edgeCases = 0;
+    for (const auto& fire : exactnessFires()) {
+        SweepSetup s(fire);
+        const GridRect w = s.plan.bounds;
+        const int mx = (w.x0 + w.x1) / 2, my = (w.y0 + w.y1) / 2;
+        const std::vector<GridRect> areas = {
+            GridRect{ 0, 0, GRID_WIDTH, GRID_HEIGHT },                       // Whole grid (no ring possible)
+            GridRect{ 1, 1, GRID_WIDTH - 1, GRID_HEIGHT - 1 },               // Ring is the grid's outermost cells
+            GridRect{ 0, my - 50, mx, my + 50 },                             // Touches the left edge
+            GridRect{ mx, my - 50, GRID_WIDTH, my + 50 },                    // Touches the right edge
+            GridRect{ mx - 50, 0, mx + 50, my },                             // Touches the top edge
+            GridRect{ mx - 50, my, mx + 50, GRID_HEIGHT },                   // Touches the bottom edge
+            GridRect{ mx - 41, my - 33, mx + 29, my + 47 },                  // Inside, cut through the band
+            GridRect{ w.x0 + 3, my, w.x1 - 3, my + 1 },                      // One row
+            GridRect{ mx, w.y0 + 3, mx + 1, w.y1 - 3 },                      // One column
+        };
+        for (const GridRect& area : areas) {
+            const bool guarded = area.x0 > 0 && area.y0 > 0 && area.x1 < GRID_WIDTH && area.y1 < GRID_HEIGHT;
+            (guarded ? guardedCases : edgeCases) += 1;
+            // Band cells in the ring just outside the area (the ring must hide them from the flood, then restore them)
+            for (int x = area.x0 - 1; x <= area.x1; ++x)
+                for (const int y : { area.y0 - 1, area.y1 })
+                    if (x >= 0 && x < GRID_WIDTH && y >= 0 && y < GRID_HEIGHT) ringBand += s.plan.zone[at(x, y)] == 1;
+            std::vector<int> original(N, -1), fast(N, -1);
+            ref::ownerSeedAndFlood(s.plan.lanes, s.plan.zone, area, original);
+            std::vector<std::uint8_t> zone = s.plan.zone;
+            buildOwnerMapUsingZone(s.plan.lanes, zone, area, fast, -1);
+            zoneChanged += zone != s.plan.zone;
+            for (int i = 0; i < N; ++i) {
+                const int x = i % GRID_WIDTH, y = i / GRID_WIDTH;
+                const bool inside = x >= area.x0 && x < area.x1 && y >= area.y0 && y < area.y1;
+                if (!inside) { differ += fast[i] != -1; continue; }
+                if (original[i] >= 0) { differ += fast[i] != original[i]; ++compared; }
+            }
+        }
+    }
+    std::printf("  (%d guarded and %d edge areas, %lld flooded cells compared, %lld band cells in rings; "
+                "%lld differ, zone changed in %lld)\n",
+                guardedCases, edgeCases, compared, ringBand, differ, zoneChanged);
+    CHECK(differ == 0);
+    CHECK(zoneChanged == 0);
+    CHECK(guardedCases > 0 && edgeCases > 0);
+    CHECK(ringBand > 0);       // The band really runs through some rings
+    CHECK(compared > 100000);
+}
+
+// 2026-11-30: stampLaneCoverage fills the certainly-covered middle of each row in one go (innerRunOfRow) and
+// tests only the cells either side. Lanes as the planner lays them (lanes and gap-fill lanes on the test fires,
+// in the planner's window and in a window cut through them), each stamped on top of the coverage of the lanes
+// before it the way fillCoverageGaps stamps them: the bitmap must match the original disc stamps after every lane.
+TEST(lane_stamp_row_fill_matches_disc_stamps_on_planner_lanes) {
+    long long lanesStamped = 0, mismatched = 0, marked = 0;
+    for (const auto& fire : exactnessFires()) {
+        SweepSetup s(fire);
+        const GridRect w = s.plan.bounds;
+        const int mx = (w.x0 + w.x1) / 2, my = (w.y0 + w.y1) / 2;
+        for (const GridRect& area : { w, GridRect{ mx - 70, my - 90, mx + 110, my + 60 } }) {
+            const size_t cells = static_cast<size_t>(area.x1 - area.x0) * (area.y1 - area.y0);
+            std::vector<std::uint8_t> fast(cells, 0), original(cells, 0);
+            for (const SweepLane& lane : s.plan.lanes) {
+                stampLaneCoverage(lane, area, fast);
+                ref::stampLane(lane, area, original);
+                mismatched += fast != original;
+                ++lanesStamped;
+            }
+            for (std::uint8_t v : original) marked += v;
+        }
+    }
+    std::printf("  (%lld planner lanes stamped, %lld cells marked, %lld stamps differ)\n", lanesStamped, marked,
+                mismatched);
+    CHECK(mismatched == 0);
+    CHECK(lanesStamped > 100);
+    CHECK(marked > 0);
+}
+
 // Original (pre-2026-11-25) sector matching, kept word for word: it counted shared cells by scanning every cell of
 // the plan window and searched the fleet's ids for each one. The planner now counts over its list of band cells
 // with a sector-to-drone table worked out once.
