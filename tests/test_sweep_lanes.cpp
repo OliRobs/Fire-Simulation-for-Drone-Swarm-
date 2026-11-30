@@ -390,6 +390,20 @@ std::vector<std::vector<Vec2>> tracePerimeterLineOriginal(const DistanceTransfor
 // Lane coverage is now worked out per cell (only the samples that can reach each cell are tested). It must mark
 // exactly the cells the original disc-per-sample stamp (ref::stampLane, kept above) marks. Random lanes at every
 // angle and length, with several runs, axis-aligned and zero-length runs, clipped by the area's edges.
+// Lanes are laid closer than one sweep swath, so neighbouring swaths overlap by at least SWEEP_SIDELAP but by
+// no more than one cell's rounding beyond it (config.h, "Sensor payloads"); and a round fire is still fully seen
+// with the 50 m sweep radius.
+TEST(lane_spacing_keeps_sweep_sidelap) {
+    const float swath = 2.0f * SWEEP_SENSOR_RADIUS;                       // Cells
+    CHECK(LANE_SPACING > 0);
+    CHECK(LANE_SPACING <= swath * (1.0f - SWEEP_SIDELAP) + 1e-4f);        // Overlap at least the sidelap
+    CHECK(LANE_SPACING + 1 > swath * (1.0f - SWEEP_SIDELAP));            // Rounded down by under one cell
+    CHECK(static_cast<float>(LANE_SPACING) < swath);                     // Swaths overlap, never just touch
+    CHECK(LANE_COVER_RADIUS == SWEEP_SENSOR_RADIUS + 0.5f);              // Coverage uses the sweep payload
+    SweepSetup round(discFire(400, 400, 30));
+    CHECK(unseenInnerCells(round.plan) == 0);
+}
+
 TEST(lane_stamp_matches_disc_stamps) {
     std::mt19937 rng(11);
     std::uniform_real_distribution<float> pos(300.0f, 700.0f), len(0.0f, 300.0f), ang(0.0f, 6.2831853f), gap(0.0f, 40.0f);
@@ -818,7 +832,7 @@ TEST(sweep_lanes_point_at_a_round_fire) {
         if (std::fabs(rIn - (r + MIN_FIRE_DISTANCE)) > 2.0f) ++badEnd;
     }
     std::printf("  (%d main lanes; off direction %d, off start %d, off end %d)\n", mainLanes, badDir, badStart, badEnd);
-    // One lane per 120 m (at most) of perimeter line
+    // One lane per LANE_SPACING (80 m, at most) of perimeter line
     CHECK(mainLanes == static_cast<int>(std::ceil(loopLength(s.plan.perimeterLoops[0]) / LANE_SPACING)));
     CHECK(badDir == 0);
     CHECK(badStart == 0);
@@ -863,7 +877,7 @@ TEST(sweep_sectors_are_exclusive_and_contiguous) {
     for (int r : runsOf) CHECK(r == 1);
 
     // At the perimeter line, the edge lanes of neighbouring sectors are one lane spacing apart (+- 1 cell),
-    // i.e. the border is halfway between them and each edge lane is 60 m inside it. Measured on a round fire,
+    // i.e. the border is halfway between them and each edge lane is half a spacing (40 m) inside it. Measured on a round fire,
     // where the straight distance between seeds equals the distance along the line (the bay puts a sharp
     // corner in the perimeter line, where the straight distance is shorter).
     SweepSetup round(discFire(400, 400, 30));

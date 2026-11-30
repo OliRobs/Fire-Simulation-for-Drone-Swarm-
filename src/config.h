@@ -135,6 +135,27 @@ constexpr int MAX_ACO_DRONES = 10;                // Most ACO drones; above this
 constexpr float ACO_SPACING_MIN_SPEED = 0.25f;    // Slowest a crowded ACO drone flies, as a fraction of DRONE_SPEED
 constexpr float ACO_SPACING_TOLERANCE = 0.05f;    // Gaps within 5 % of an even share count as evenly spaced
 
+// --- Sensor payloads (one per drone role) ---
+// The two roles carry different payloads, so each has its own sensor radius (set in metres, converted to cells
+// in section 5). Both are worked out for a DJI M30T-class radiometric thermal camera (640 x 512 pixels, 12 um
+// pixel pitch, 9.1 mm focal length) flown at 120 m above the ground, the UK / US height limit for small drones:
+//   horizontal field of view = 2 atan((640 x 12 um / 2) / 9.1 mm) = 46 deg
+//   ground swath at 120 m    = 2 x 120 m x tan(23 deg) = 101 m, so a half-width of ~50 m
+//   pixel angle (IFOV)       = 12 um / 9.1 mm = 1.3 mrad
+// Sweep drones: a downward-looking thermal camera mapping the fire front. The radius is the swath half-width.
+// Lanes are laid closer together than one full swath, so neighbouring swaths overlap by at least SWEEP_SIDELAP;
+// lanes exactly one swath apart would leave gaps in practice (drift, over ridges the drone must stay within
+// 120 m of the nearest ground, so the swath narrows).
+constexpr float SWEEP_SENSOR_RADIUS_M = 50.0f;    // Swath half-width of the sweep payload (101 m swath at 120 m)
+constexpr float SWEEP_SIDELAP = 0.15f;            // Least overlap between neighbouring lanes' swaths (15 %)
+// ACO drones: a gimballed wide-area RGB + thermal payload searching for hazards (spot fires ahead of the front),
+// panned round the drone, so the radius is a DETECTION range, not a downward footprint. A 1 m spot fire covers
+// 2 pixels (a safe detection rule for a target much hotter than its background) at 1 m / (2 x 1.3 mrad) =
+// ~380 m slant range, ~360 m along the ground from 120 m up; 300 m keeps a margin for terrain hiding parts of
+// the circle. It also matches the Voronoi regions (TARGET_REGION_CELLS, 630 m square): a 300-315 m circle round
+// a region's point of interest is the circle inscribed in that region.
+constexpr float ACO_SENSOR_RADIUS_M = 300.0f;     // Hazard detection radius of the ACO payload
+
 // --- Shrinking the fleet (both roles) ---
 // Growing takes effect at once; shrinking waits. A drone is removed only when one fewer drone would still keep
 // every sweep lap (built and timed) or the ACO revisit time within SHRINK_MARGIN of its limit, on SHRINK_REPLANS
@@ -163,8 +184,11 @@ constexpr double HARD_NO_FLY_SQ = (HARD_MIN_FIRE_DISTANCE + 0.5) * (HARD_MIN_FIR
 // MIN_FIRE_DISTANCE (+0.5) or the smaller HARD_MIN_FIRE_DISTANCE, so distances further out than this are never
 // needed and the transform only works out a window this far round the fire (distance_transform.h).
 constexpr int LIVE_EDT_RANGE = MIN_FIRE_DISTANCE + 1;
-constexpr float SENSOR_RADIUS = 60.0f / SIM_CELL_SIZE_M;   // Cells; 60 m, so the swath is 120 m wide
-constexpr int LANE_SPACING = static_cast<int>(2.0f * SENSOR_RADIUS);
+constexpr float SWEEP_SENSOR_RADIUS = SWEEP_SENSOR_RADIUS_M / SIM_CELL_SIZE_M;   // Cells; 50 m (100 m swath)
+constexpr float ACO_SENSOR_RADIUS = ACO_SENSOR_RADIUS_M / SIM_CELL_SIZE_M;       // Cells; 300 m
+// Most distance between sweep lanes, in whole cells: one swath less the sidelap, rounded DOWN so the overlap is
+// never less than SWEEP_SIDELAP. With 10 m cells: 100 m x 0.85 = 85 m -> 8 cells = 80 m (20 % sidelap).
+constexpr int LANE_SPACING = static_cast<int>(2.0f * SWEEP_SENSOR_RADIUS * (1.0f - SWEEP_SIDELAP));
 constexpr float DRONE_SPEED = DRONE_SPEED_MPS * SIM_MINUTES_PER_TICK * 60.0f / SIM_CELL_SIZE_M;   // Cells per tick
 // Voronoi region size target: 630 m x 630 m
 constexpr int TARGET_REGION_CELLS = static_cast<int>(405000.0f / (SIM_CELL_SIZE_M * SIM_CELL_SIZE_M) + 0.5f);

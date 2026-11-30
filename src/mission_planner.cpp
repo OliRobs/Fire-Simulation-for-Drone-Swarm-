@@ -474,7 +474,7 @@ MissionPlan planMission(const DistanceTransform& liveEdt, const DistanceTransfor
     // ------------------------------------------------------------------------
     // Step 4: Sweep Lanes along the Perimeter Line
     // ------------------------------------------------------------------------
-    // Trace the 1.2 km line into loops, seed a lane at most every 120 m along each, run each lane straight in
+    // Trace the 1.2 km line into loops, seed a lane at most every LANE_SPACING (80 m) along each, run each lane straight in
     // towards the fire, then add short gap-fill lanes where lanes spread apart in concave bays.
     //
     // The perimeter line depends only on the committed-perimeter field. While no perimeter section has moved

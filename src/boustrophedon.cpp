@@ -211,9 +211,9 @@ namespace {
 // ----------------------------------------------------------------------------
 // Lay Lanes Along the Perimeter Line
 // ----------------------------------------------------------------------------
-// For each loop: n = ceil(length / LANE_SPACING) seeds, evenly spaced (so never more than 120 m apart and
+// For each loop: n = ceil(length / LANE_SPACING) seeds, evenly spaced (so never more than LANE_SPACING, 80 m, apart and
 // the spacing has no short leftover at the end of the loop). Sector borders fall halfway between two lanes,
-// so each sector's first lane is half a spacing (60 m) inside its border.
+// so each sector's first lane is half a spacing (40 m) inside its border.
 std::vector<SweepLane> layLanes(const std::vector<std::vector<Vec2>>& loops, const DistanceTransform& perimEdt,
                                 const std::vector<std::uint8_t>& zone) {
     std::vector<SweepLane> lanes;

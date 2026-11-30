@@ -36,7 +36,7 @@ Renderer::Renderer(const GridSpec& spec, const std::vector<std::uint8_t>& terrai
     terrainShade_(terrainShade),
     pixels_(static_cast<size_t>(W_)* H_ * 4, 255),       // RGBA primary grid buffer
     overlayPixels_(static_cast<size_t>(W_)* H_ * 4, 0),   // RGBA mission overlay buffer
-    marker_(3.0f), sensor_(SENSOR_RADIUS* CELL_SIZE), body_(5.0f),
+    marker_(3.0f), sensor_(SWEEP_SENSOR_RADIUS* CELL_SIZE), body_(5.0f),
     view_(static_cast<float>(W_ * CELL_SIZE), static_cast<float>(H_ * CELL_SIZE)) {
     window_.setFramerateLimit(30); // Cap frame rate to 30 FPS
 
@@ -56,7 +56,7 @@ Renderer::Renderer(const GridSpec& spec, const std::vector<std::uint8_t>& terrai
 
     // Configure shape graphics for POI markers, drone sensors, and drone bodies
     marker_.setOrigin(3.0f, 3.0f);
-    sensor_.setOrigin(SENSOR_RADIUS * CELL_SIZE, SENSOR_RADIUS * CELL_SIZE);
+    // Sensor circle: its radius and origin are set per drone when drawn (each role has its own payload radius)
     sensor_.setFillColor(sf::Color::Transparent);
     sensor_.setOutlineThickness(1.0f);
     body_.setOrigin(5.0f, 5.0f);
@@ -320,7 +320,11 @@ void Renderer::draw(const MissionPlan& plan, const std::vector<Drone>& drones) {
         const sf::Color c = d.state == DroneState::Returning ? kReturningColour
                           : d.isACO ? kAcoColour : sectorColour(d.id);
 
-        // Render sensor radius circle outline
+        // Render sensor radius circle outline, sized for this drone's payload: the sweep thermal swath (50 m) or
+        // the ACO hazard-detection radius (300 m), sensorRadius() in drone.h. The origin is kept at the centre.
+        const float r = sensorRadius(d) * CELL_SIZE;
+        sensor_.setRadius(r);
+        sensor_.setOrigin(r, r);
         sensor_.setOutlineColor(sf::Color(c.r, c.g, c.b, 160));
         sensor_.setPosition(d.pos.x * cs, d.pos.y * cs);
         window_.draw(sensor_);

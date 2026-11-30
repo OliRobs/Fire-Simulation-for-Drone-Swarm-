@@ -230,7 +230,9 @@ TEST(sweep_laps_stay_within_the_cap) {
         for (float lap : s.plan.sweepLapS) std::printf(" %.1f", lap / 60.0f);
         std::printf(" min)\n");
         CHECK(sectors >= MIN_SWEEP_DRONES && sectors <= MAX_SWEEP_DRONES);
-        CHECK(sectors < MAX_SWEEP_DRONES);   // These fires are small enough not to need the maximum
+        // The new and 1 km fires are small enough not to need the maximum. The 2 km fire needs all 10 since the
+        // lanes moved to 80 m apart (config.h, "Sensor payloads"), but its laps must still fit (checked below).
+        if (r < 100) CHECK(sectors < MAX_SWEEP_DRONES);
         CHECK(s.plan.sweepNeeded == sectors);
         CHECK(!s.plan.sweepOverLimit);
         for (int k = 0; k < sectors; ++k) {
