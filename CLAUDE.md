@@ -7,8 +7,10 @@ surveys round the fire. README.md has the module table and input-data notes.
 
 - Full build: `cmake -S . -B build && cmake --build build`, then run `./build/wildfire` from the repo root
   (it loads the LANDFIRE layers from the repo root or `landfire/`, falling back to `elevation_map.tif`).
-- Tests: `./build/wf_tests` (or `ctest --test-dir build`). They are headless and take about 25 s (most of
-  it the end-to-end mission test on the 2000 x 2000 grid).
+- Tests: `./build/wf_tests` (all, about 20 s) or `ctest --test-dir build -j` (one entry per test file, in
+  parallel). They are headless. `wf_tests <name substring>` runs matching tests, `wf_tests --list` lists them,
+  `ctest -LE slow` skips the SLOW_TESTs (end-to-end mission test, bit-for-bit reference comparisons) and takes
+  a few seconds. Tests live in `tests/test_<module>.cpp`; shared helpers in `tests/test_support.h`.
 - Core and tests only, without SFML or GDAL: add `-DWF_BUILD_APP=OFF`.
 - Benchmark: `./build/wf_bench [frames]` prints per-phase times and a results checksum. CI (Linux) fails if the
   checksum differs from `tools/bench_checksum.txt`. Optimisations must leave it unchanged; a change meant to alter
@@ -31,11 +33,17 @@ surveys round the fire. README.md has the module table and input-data notes.
   use it.
 - Library layering: only `raster_io` and `terrain` use GDAL; only `renderer` and `main.cpp` use SFML.
   Everything else is in `wf_core`, which must build without either so the tests stay headless.
+- The grid size is a run-time `GridSpec` (`grid.h`). `GRID_WIDTH` / `GRID_HEIGHT` in `config.h` are only the app's
+  default, read by `main.cpp` and `wf_bench`; nothing else in `src/` may use them (`grep -rn GRID_ src/`).
+  Classes sized by the grid take a GridSpec in their constructor; code that is given a `DistanceTransform`
+  reads the grid from it (`grid()`). Entry points that take a per-cell vector check its size
+  (`requireGridSize`).
 - Terrain comes from USGS 3DEP 1 m DEM tiles (`USGS_1M_11_x41-42y379-380_*.tif`, UTM zone 11, San Gabriel
-  Mountains). They define the simulation grid: GRID_WIDTH x GRID_HEIGHT = 2000 x 2000 cells of SIM_CELL_SIZE_M =
-  10 m, i.e. exactly the four tiles. Each cell's elevation, slope (mean of the 1 m slopes) and aspect come from the
+  Mountains). The simulation grid is GRID_WIDTH x GRID_HEIGHT = 1200 x 1000 cells of SIM_CELL_SIZE_M =
+  10 m (12 km x 10 km), a window cut from the 20 km x 20 km mosaic of the four tiles and centred on it
+  (`--centre` moves it). Each cell's elevation, slope (mean of the 1 m slopes) and aspect come from the
   1 m pixels inside it (`aggregateFineTopography`), read in strips so the 1 m data is never all in memory. Do not
-  run the fire on 1 m cells (400 M cells, ~16 GB, and below Rothermel's scale).
+  run the fire on 1 m cells (120 M cells for this window, ~5 GB, and below Rothermel's scale).
 - Other input data is LANDFIRE (US only, EPSG:5070 Albers, 30 m): FBFM40 fuel models, operational roads and the
   canopy layers CC (%), CH (m x 10), CBH (m x 10), CBD (kg/m3 x 100), plus elevation and slope (degrees), which are
   used only where there are no DEM tiles. Files are found by name in `--data`, else `landfire/` (DEM tiles also in
@@ -48,7 +56,9 @@ surveys round the fire. README.md has the module table and input-data notes.
 - Fire spread is Rothermel (`rothermel.cpp`), equations from Andrews 2018 (RMRS-GTR-371); canopy wind sheltering
   from Andrews 2012; crown fire (`crown_fire.cpp`) is the Finney 1998 method (Van Wagner 1977 thresholds, Rothermel
   1991 crown rate). Weather (fuel moisture, foliar moisture, wind) is not in the LANDFIRE data; the placeholders
-  are in `config.h` / `FireWeather` (README lists them).
+  are in `config.h` / `FireWeather` (README lists them). A scenario file replaces them at start-up
+  (`--weather <file>`, parsed by `weather.cpp`; `scenarios/default.ini` holds the defaults), so a new weather
+  input goes in FireWeather, the key table in `weather.cpp`, `scenarios/default.ini` and the README table.
 
 ## Drone survey design
 
@@ -88,8 +98,8 @@ These behaviours were asked for explicitly. Keep them when changing planning cod
 
 - Comment all code clearly: a header block above each function saying what it does and why, and comments on
   non-obvious steps. Match the existing style (`// ----` section banners).
-- Any change to fire spread, planning or drone movement needs a test in `tests/tests.cpp`. Run `wf_tests`
-  before committing.
+- Any change to fire spread, planning or drone movement needs a test in the module's `tests/test_*.cpp`
+  (a new test file goes in `WF_TEST_FILES` in `CMakeLists.txt`). Run `wf_tests` before committing.
 - Work on a branch and open a pull request; don't push to `main`.
 - Physics and fuel constants come from the papers in the claude.ai project (Scott & Burgan 2005 for the fuel
   models; Andrews 2018 RMRS-GTR-371 for the Rothermel equations). Cite the source in a comment when adding one.

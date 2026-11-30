@@ -3,7 +3,8 @@
 Wildfire spread on real terrain using Rothermel's surface fire spread model, driven by USGS 1 m lidar
 elevation (terrain) and LANDFIRE data (Scott & Burgan 40 fuel models, canopy, operational roads). The wind is
 adjusted over the terrain by a mass-conserving wind solver (WindNinja's method), so each cell has its own wind
-speed and direction (see "Terrain wind"). The fire runs on 10 m cells over a 20 km x 20 km area. A drone swarm surveys round the fire:
+speed and direction (see "Terrain wind"). The fire runs on 10 m cells over a 12 km x 10 km area
+(1200 x 1000 cells). A drone swarm surveys round the fire:
 sweep drones fly lanes at right angles to the fire inside the perimeter, each in its own sector, and ACO drones
 share an ant-colony-optimised tour outside it, all kept clear of the fire. The fleet grows and shrinks with the
 fire so every sweep lap and every revisit on the tour stays within 20 minutes (see "Drone survey").
@@ -15,7 +16,14 @@ Needs CMake 3.16+, **SFML 2.5 – 2.6** (not SFML 3, the API changed) and GDAL 3
     cmake -S . -B build && cmake --build build
     ./build/wildfire        # run from the repo root (reads the .tif files there, in ./landfire or ./dem)
     ./build/wildfire --data D:/gis/landfire --centre -117.87 34.25   # another folder / window centre
-    ./build/wf_tests        # headless tests
+    ./build/wildfire --weather scenarios/default.ini --wind 35 --wind-from 270   # weather scenario (below)
+    ./build/wf_tests        # headless tests (all of them)
+    ./build/wf_tests wind   # only the tests whose name contains "wind"; --list lists them
+    ctest --test-dir build -j -LE slow   # quick run: every test file in parallel, slow tests left out
+
+The tests are in one file per module (`tests/test_<module>.cpp`, sharing `tests/test_support.h`), on a small
+built-in framework (`tests/test_framework.h`: `TEST`, `SLOW_TEST`, `CHECK`). ctest has one entry per file plus
+a `slow` entry, labelled `slow`, for the tests that take a second or so each.
 
 To build just the simulation core and the tests, without SFML or GDAL:
 
@@ -86,14 +94,17 @@ When tiles are found they replace LANDFIRE's 30 m elevation and slope:
 
 - **Grid.** The tiles are joined into one mosaic (an in-memory GDAL VRT) and the simulation grid is a
   GRID_WIDTH x GRID_HEIGHT window of 10 m cells cut from it in its UTM zone (already north-up), centred on the
-  tiles: 2000 x 2000 cells = exactly the four tiles. `--centre` moves the window.
+  tiles. GRID_WIDTH x GRID_HEIGHT is 1200 x 1000 cells (12 km x 10 km), so the window covers the middle of
+  the 20 km x 20 km mosaic: about easting 414-426 km and northing 3785-3795 km, leaving 4 km of tile east and
+  west and 5 km north and south. `--centre` moves the window; it is still cut on the DEM's own grid (edges on
+  whole metres), and cells moved off the tiles use the LANDFIRE elevation and slope.
 - **Terrain per cell.** Slope is worked out on every 1 m pixel (Horn's method) and averaged into the cell, so a
   cell crossing a gully or steep bank keeps that steepness (slope from 10 m averaged elevations would smooth it
   away, and Rothermel's slope factor grows with tan^2 of the slope). Elevation is the mean of the 100 pixels; the
   upslope direction (aspect) is that of the mean gradient. See `aggregateFineTopography` in `topography.cpp`.
-- **Memory.** The 400 million pixels are read in strips of 50 cell rows (~40 MB each), never all at once.
-  Loading takes roughly 20 s.
-- **Why not 1 m cells?** 400 million cells would need ~16 GB and tiny time steps, and 1 m is below the scale the
+- **Memory.** The window's 120 million 1 m pixels are read in strips of 50 cell rows (~24 MB each), never all
+  at once. Loading takes several seconds (roughly 20 s when the window was the whole 20 km mosaic).
+- **Why not 1 m cells?** 120 million cells for this window would need ~5 GB and tiny time steps, and 1 m is below the scale the
   Rothermel model is meant for (a uniform fuel bed); the LANDFIRE fuel data is 30 m anyway.
 - Cells the tiles don't cover (only if the window is moved off them) fall back to the LANDFIRE elevation and slope.
 
@@ -104,7 +115,7 @@ the tiles (check its GeoJSON footprint).
 | Layer | Used for | Notes |
 |---|---|---|
 | 1 m DEM tiles (`USGS_1M_`, m) | Simulation grid, elevation, slope and aspect | See above. Takes priority over the LANDFIRE elevation and slope. |
-| Elevation (`_Elev_`, m) | Without DEM tiles: simulation grid, background shading, **aspect** (which way is uphill) | The download is 30 m pixels over ~264 x 207 km, so a window of GRID_WIDTH x GRID_HEIGHT cells (2000 x 10 m = 20 km) is cut out, centred on the raster centre or on `--centre <lon> <lat>`. Not read when the DEM tiles cover the whole window. |
+| Elevation (`_Elev_`, m) | Without DEM tiles: simulation grid, background shading, **aspect** (which way is uphill) | The download is 30 m pixels over ~264 x 207 km, so a window of GRID_WIDTH x GRID_HEIGHT cells (1200 x 1000 cells of 10 m = 12 km x 10 km) is cut out, centred on the raster centre or on `--centre <lon> <lat>`. Not read when the DEM tiles cover the whole window. |
 | Slope (`_SlpD_`, degrees) | Without DEM tiles: Rothermel slope factor | Missing cells (or a missing layer) fall back to slope computed from the elevation. |
 | FBFM40 (`FBFM40`) | Fuel model per cell | Scott & Burgan model numbers, looked up in `fuel_models.cpp` (Table 7 of RMRS-GTR-153). 91-99 (urban, water, agriculture, bare...) and NoData don't burn. |
 | Roads (`_Roads_`) | Fuel breaks (not drawn unless `R` is pressed) | Classes 20 primary, 21 secondary, 22 tertiary, 23 thinned. Road cells don't burn (`ROADS_ARE_FUEL_BREAKS`); diagonal road lines hold too. |
@@ -165,7 +176,8 @@ published values (`wf_tests`).
 
 ### Data the model still needs (not in the LANDFIRE layers)
 
-These are fixed placeholder values in `config.h` / `FireWeather` for now:
+These are placeholder values for now: the defaults in `config.h` / `FireWeather`, which a weather scenario
+file can replace at start-up (see "Weather scenario files" below):
 
 | Input | Current value | Where to get it |
 |---|---|---|
@@ -177,6 +189,36 @@ These are fixed placeholder values in `config.h` / `FireWeather` for now:
 
 Aspect is not needed as a separate layer: it is computed from the elevation (Horn's method, `topography.cpp`),
 from the 1 m DEM when the tiles are present.
+
+### Weather scenario files (`--weather`)
+
+`wildfire --weather <file>` reads a scenario on top of the defaults; `--wind <km/h>` and `--wind-from <deg>`
+then override the wind (handy for trying a wind shift without editing a file). The start-up log prints the
+scenario and where it came from. `scenarios/default.ini` holds the defaults, each with its units and source:
+copy it and edit.
+
+    # A hot, dry, windy afternoon          '#' or ';' starts a comment; blank lines are ignored
+    wind_20ft_kmh = 35                     one "key = value" per line
+    wind_from_deg = 270
+    moisture_1h_pct = 3                    moistures in percent (stored as fractions: 3 -> 0.03)
+    crown_fire = true                      true/false, yes/no, on/off or 1/0
+
+| Key | Meaning | Default | Allowed |
+|---|---|---|---|
+| `wind_20ft_kmh` | open wind 20 ft above the vegetation, km/h | 20 | 0 .. 150 |
+| `wind_from_deg` | direction the wind blows from, degrees clockwise from north | 225 | 0 .. 360 |
+| `wind_adjustment_factor` | midflame / 20-ft wind; 0 = from fuel depth and canopy (Andrews 2012) | 0 | 0 .. 1 |
+| `wind_limit` | cap at Rothermel's maximum reliable wind | true | boolean |
+| `wind_stability_alpha` | terrain wind stability (1 neutral, < 1 stable, > 1 unstable) | 1 | 0.05 .. 10 |
+| `moisture_1h_pct`, `moisture_10h_pct`, `moisture_100h_pct` | dead fuel moisture, % | 6, 7, 8 | 1 .. 60 |
+| `moisture_live_herb_pct`, `moisture_live_woody_pct` | live fuel moisture, % | 60, 90 | 30 .. 300 |
+| `crown_fire` | allow torching and crown fire | true | boolean |
+| `foliar_moisture_pct` | canopy foliar moisture, % | 100 | 30 .. 300 |
+
+Keys left out keep their default. An unknown key, a key given twice, a line without `=`, a value that is not a
+number (or not a boolean where one is needed) or out of range stops the program with the file name and line
+number, e.g. `my.ini:3: unknown key 'wind_speed'`, so a typo never silently runs a different scenario. The
+parser is `weather.cpp` (no extra dependency); `wildfire --help` lists the keys.
 
 ## Terrain wind (`wind_solver.cpp`)
 
@@ -304,6 +346,7 @@ On 30 m cells with 600 m columns (fast; the full 10 m / 100 m resolution gives t
 | 600 m deep north-south valley, wind from the SW | On the floor the wind slows to 16 km/h and turns from 45 deg to 29 deg, towards the valley axis |
 | Stability | Flank turning: stable > neutral > unstable |
 | Fire model | A field equal to the open wind gives identical spread rates; a field blowing north makes the fire run north |
+| Golden fields | Six solves (square and non-square cells, 3-20 layers, alpha 0.3 / 1 / 3, a forest patch) hash to recorded values: any change to the solved wind, to the last bit, fails (compared on GCC / x86-64 Linux, like `tools/wind_checksum.txt`) |
 
 The mass error is measured from the third layer of elements up. In the lowest two layers the node smoothing
 (step 5) mixes in the ground nodes' slip velocity, so div(u) there reflects the smoothing rather than the solve.
@@ -336,6 +379,7 @@ The solve itself conserves mass in the finite-element sense everywhere.
 | Module | Responsibility |
 |---|---|
 | config.h, types.h | constants, neighbour tables, Vec2, Cell |
+| grid.h | GridSpec: the grid's size and cell size, passed at run time (config.h's GRID_WIDTH x GRID_HEIGHT is only the app's default) |
 | raster_io, terrain | GDAL loading: finds the DEM tiles and LANDFIRE layers, cuts the window, reads the 1 m DEM in strips, warps every layer onto the grid (only code using GDAL) |
 | viewport | Zoom and pan maths (headless, tested); the renderer turns it into an sf::View |
 | fuel_models | The 40 Scott & Burgan fuel models (Table 7 of RMRS-GTR-153), looked up by FBFM40 code |
@@ -358,7 +402,10 @@ Library layering: wf_core (everything except GDAL/SFML) <- wf_io (GDAL), wf_rend
 
 ## Key settings (config.h)
 
-The grid is GRID_WIDTH x GRID_HEIGHT = 2000 x 2000 cells of SIM_CELL_SIZE_M = 10 m. The drone and perimeter
+The app's grid is GRID_WIDTH x GRID_HEIGHT = 1200 x 1000 cells of SIM_CELL_SIZE_M = 10 m (12 km x 10 km). Only
+`main.cpp` and the benchmark read GRID_WIDTH / GRID_HEIGHT: they build a `GridSpec` (grid.h) and everything else
+takes it (or reads it from a `DistanceTransform` built with it), so tests also run on small and non-square
+grids. The drone and perimeter
 distances are set in metres and converted to cells with `cellsFromMetres`, so they keep the same ground
 distances they had on the original 30 m cells:
 

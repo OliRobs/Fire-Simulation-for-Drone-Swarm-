@@ -75,6 +75,9 @@
     <ClCompile Include="src\wind_overlay.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="src\weather.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="src\wind_solver.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -140,10 +143,16 @@
     <ClInclude Include="src\types.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\grid.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="src\voronoi.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\wind_overlay.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\weather.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\wind_solver.h">
