@@ -101,6 +101,63 @@ namespace {
             for (int x = x0; x <= x1; ++x)
                 if (sqDist(Vec2(x + 0.5f, y + 0.5f), c) <= r2) covered[(y - area.y0) * w + (x - area.x0)] = 1;
     }
+
+    // ------------------------------------------------------------------------
+    // Run of cells on row y that are certainly covered by the lane run a -> a + dir * len (2026-11-30)
+    // ------------------------------------------------------------------------
+    // stampLaneCoverage marks a cell without testing any sample when its centre is within sqrt(inner2) of the
+    // run's line ("across") and level with the run (0 <= "along" <= len): the nearest sample is then at most half
+    // a step along, so within r - MARGIN of the cell, and the original float disc test certainly passes for it.
+    //
+    // On one row both quantities are linear in x, so the cells meeting both conditions form one run of x. This
+    // works that run out directly, so the caller can fill it in one go instead of testing each cell.
+    //
+    // Exactness: the run is worked out in double precision and then shrunk by EPS = 0.01 cell on every bound, so
+    // each cell in it is level with the run and within sqrt(inner2) - 0.01 of the line. It therefore meets the
+    // same condition as the per-cell shortcut with room to spare (that condition already keeps MARGIN = 0.1 cell,
+    // about a thousand times the float rounding, between it and the original test). A cell left out of the run
+    // is not lost: it still goes through the unchanged per-cell test. Each cell's result is independent of the
+    // others, so filling some cells first changes no cell's outcome. The marked cells are exactly as before.
+    //
+    // The result is clipped to [rx0, rx1] (the cells the caller would look at). fx1 < fx0 means no such cells.
+    // ------------------------------------------------------------------------
+    void innerRunOfRow(Vec2 a, Vec2 dir, float len, int y, float inner2, int rx0, int rx1, int& fx0, int& fx1) {
+        fx0 = 0;
+        fx1 = -1;
+        if (inner2 <= 0.0f) return;
+        constexpr double EPS = 0.01;                 // Shrinks every bound, so rounding here can't add a cell
+        const double dx = dir.x, dy = dir.y;
+        const double cy = y + 0.5 - a.y;             // Cell centre's y offset from a
+        const double halfWidth = std::sqrt(static_cast<double>(inner2)) - EPS;
+        if (halfWidth <= 0.0) return;
+        double lo = rx0, hi = rx1;                   // Interval of x still allowed
+
+        // Across the line: across(x) = (x + 0.5 - a.x) * dy - cy * dx must lie within +-halfWidth
+        if (std::fabs(dy) > 1e-9) {
+            const double base = cy * dx;
+            const double xa = a.x - 0.5 + (base - halfWidth) / dy, xb = a.x - 0.5 + (base + halfWidth) / dy;
+            lo = std::max(lo, std::min(xa, xb));
+            hi = std::min(hi, std::max(xa, xb));
+        } else if (std::fabs(cy * dx) > halfWidth) {
+            return;                                  // Row parallel to the run and too far from it
+        }
+
+        // Along the run: along(x) = (x + 0.5 - a.x) * dx + cy * dy must lie within [EPS, len - EPS]
+        const double along0 = EPS, along1 = static_cast<double>(len) - EPS;
+        if (along1 < along0) return;
+        if (std::fabs(dx) > 1e-9) {
+            const double c = cy * dy;
+            const double xa = a.x - 0.5 + (along0 - c) / dx, xb = a.x - 0.5 + (along1 - c) / dx;
+            lo = std::max(lo, std::min(xa, xb));
+            hi = std::min(hi, std::max(xa, xb));
+        } else if (cy * dy < along0 || cy * dy > along1) {
+            return;                                  // Run is vertical and this row is past one of its ends
+        }
+
+        if (hi < lo) return;
+        fx0 = static_cast<int>(std::ceil(lo));      // Whole cells inside [lo, hi]
+        fx1 = static_cast<int>(std::floor(hi));
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -172,7 +229,16 @@ void stampLaneCoverage(const SweepLane& lane, const GridRect& area, std::vector<
                 rx1 = std::min(x1, static_cast<int>(std::ceil(std::max(xa, xb))) + 1);
             }
             std::uint8_t* const row = covered.data() + static_cast<size_t>(y - area.y0) * w - area.x0;
+
+            // Middle of the swath in one go (2026-11-30): the cells of this row that are certainly covered (see
+            // innerRunOfRow) are set with one fill instead of one test each. Only the cells either side of that
+            // run, near the swath's edges or past the run's ends, still go through the per-cell test below.
+            int fx0 = 0, fx1 = -1;   // Cells fx0..fx1 are filled (empty when fx1 < fx0)
+            innerRunOfRow(a, dir, len, y, inner2, rx0, rx1, fx0, fx1);
+            if (fx1 >= fx0) std::fill(row + fx0, row + fx1 + 1, std::uint8_t{ 1 });
+
             for (int x = rx0; x <= rx1; ++x) {
+                if (x == fx0 && fx1 >= fx0) { x = fx1; continue; }   // Already filled above
                 std::uint8_t& cov = row[x];
                 if (cov) continue;                                     // Already covered (by this or another lane)
                 const Vec2 p(x + 0.5f, y + 0.5f), rel = p - a;
@@ -588,7 +654,51 @@ void buildOwnerMapUsingZone(const std::vector<SweepLane>& lanes, std::vector<std
     for (int k = 0; k < NUM_DIRS; ++k) offset[k] = DY[k] * GRID_WIDTH + DX[k];
     std::uint8_t* const zp = zone.data();
     int* const op = owner.data();
-    for (size_t head = 0; head < queue.size(); ++head) {
+
+    // Guard ring (2026-11-30). When the area lies at least one cell inside the grid on every side, the ring of
+    // cells just outside it is set to 0 ("not a band cell") for the duration of the flood. A neighbour outside the
+    // area is then always in that ring, so the zone test alone rejects it, exactly as the bounds test did, and
+    // EVERY cell can use the offset loop: no per-cell interior test (which needed a division to recover x and y
+    // from the index, and four comparisons), no bounds tests. The neighbours tried, their order and the cells
+    // claimed are unchanged. The ring's values are saved first and put back after the flood, so the caller's zone
+    // map is exactly as it was. An area touching the grid's edge has no room for a ring (an offset step off the
+    // grid's left edge would wrap onto the row above), so it keeps the bounds-tested loop below.
+    const bool guarded = area.x0 > 0 && area.y0 > 0 && area.x1 < GRID_WIDTH && area.y1 < GRID_HEIGHT
+                         && area.x1 > area.x0 && area.y1 > area.y0;
+    if (guarded) {
+        // Ring cells: the rows above and below the area (corners included), then the columns either side
+        std::vector<int> ring;
+        ring.reserve(2 * static_cast<size_t>(area.x1 - area.x0 + 2) + 2 * static_cast<size_t>(area.y1 - area.y0));
+        for (int x = area.x0 - 1; x <= area.x1; ++x) {
+            ring.push_back((area.y0 - 1) * GRID_WIDTH + x);
+            ring.push_back(area.y1 * GRID_WIDTH + x);
+        }
+        for (int y = area.y0; y < area.y1; ++y) {
+            ring.push_back(y * GRID_WIDTH + area.x0 - 1);
+            ring.push_back(y * GRID_WIDTH + area.x1);
+        }
+        std::vector<std::uint8_t> saved(ring.size());
+        for (size_t i = 0; i < ring.size(); ++i) { saved[i] = zp[ring[i]]; zp[ring[i]] = 0; }
+
+        // The flood: every neighbour is either inside the area or a ring cell (zone 0, never taken)
+        for (size_t head = 0; head < queue.size(); ++head) {
+            const int idx = queue[head];
+            const int sector = op[idx];
+            for (int k = 0; k < NUM_DIRS; ++k) {
+                const int ni = idx + offset[k];
+                if (zp[ni] != 1) continue;   // Not a band cell, already claimed, or outside the area
+                zp[ni] = ZONE_CLAIMED;
+                op[ni] = sector;
+                queue.push_back(ni);
+            }
+        }
+
+        // Put the ring back (no ring cell was claimed: they all read 0 during the flood)
+        for (size_t i = 0; i < ring.size(); ++i) zp[ring[i]] = saved[i];
+    }
+
+    // Area on the grid's edge: per-cell interior test, bounds-tested neighbours for cells on the area's edge
+    for (size_t head = 0; !guarded && head < queue.size(); ++head) {
         const int idx = queue[head];
         const int x = idx % GRID_WIDTH, y = idx / GRID_WIDTH;
         const int sector = op[idx];
