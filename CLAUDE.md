@@ -71,7 +71,7 @@ These behaviours were asked for explicitly. Keep them when changing planning cod
   `SEARCH_DISTANCE`. Only the ACO region (the outer zone) is split into Voronoi regions, which give the ACO
   points of interest; the inner band is not segmented with Voronoi cells.
 - Sweep lanes run straight in from the perimeter line (traced from the committed-fire distance field), at right
-  angles to the nearest fire edge, seeded at most `LANE_SPACING` (120 m) apart. Overlap where lanes converge is
+  angles to the nearest fire edge, seeded at most `LANE_SPACING` (80 m) apart. Overlap where lanes converge is
   accepted; gap-fill lanes cover the cells lanes miss in concave bays.
 - Each sweep drone owns one sector: a contiguous run of lanes along the perimeter line, borders halfway between
   lanes. Only survey lanes are exclusive; drones may cross other sectors in transit, re-routes, fire detours and

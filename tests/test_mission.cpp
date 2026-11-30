@@ -25,6 +25,20 @@
 // ============================================================================
 // Drones
 // ============================================================================
+// Each role has its own sensor payload: sweep drones the 50 m thermal swath, ACO drones the 300 m hazard-search
+// radius (config.h, "Sensor payloads"). A returning drone keeps its role's radius.
+TEST(drone_sensor_radius_follows_role) {
+    Drone sweep, aco;
+    aco.isACO = true;
+    CHECK(sensorRadius(sweep) == SWEEP_SENSOR_RADIUS);
+    CHECK(sensorRadius(aco) == ACO_SENSOR_RADIUS);
+    CHECK(std::fabs(SWEEP_SENSOR_RADIUS * SIM_CELL_SIZE_M - 50.0f) < 1e-3f);
+    CHECK(std::fabs(ACO_SENSOR_RADIUS * SIM_CELL_SIZE_M - 300.0f) < 1e-3f);
+    CHECK(sensorRadius(aco) > sensorRadius(sweep));   // The wide-area payload sees further
+    aco.state = DroneState::Returning;
+    CHECK(sensorRadius(aco) == ACO_SENSOR_RADIUS);
+}
+
 TEST(drone_moves_at_drone_speed) {
     Drone d;
     d.pos = Vec2(10.5f, 10.5f);
@@ -150,7 +164,10 @@ TEST(fleet_shrinks_slowly_and_retired_drones_fly_home) {
 
     replan();
     const int sweepBig = mission.activeCount(false);
-    CHECK(sweepBig == 8);
+    // The fleet the 2 km fire needs (10 with the 80 m sweep lanes): enough drones above the minimum for the
+    // shrink steps below to show
+    CHECK(sweepBig == mission.plan().sweepNeeded);
+    CHECK(sweepBig > MIN_SWEEP_DRONES + 1);
     // Bring the ACO fleet down to what the big fire needs, so the counts below start from a settled fleet
     for (int k = 0; k < 3 * SHRINK_REPLANS && mission.activeCount(true) > mission.plan().acoNeeded; ++k) replan();
     const int acoBig = mission.activeCount(true);

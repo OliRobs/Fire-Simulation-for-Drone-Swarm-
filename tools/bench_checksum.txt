@@ -1,4 +1,4 @@
-3adc55676f58a95c
+c6766055b7a5d56d
 # Expected checksum of `wf_bench 2400` (first line only is read). CI fails the Linux job when the benchmark's
 # checksum differs, i.e. when a change alters the simulation or planning results.
 # A change that is MEANT to alter results (new behaviour, a config.h design value, a bug fix) updates the first

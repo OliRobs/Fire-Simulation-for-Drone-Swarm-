@@ -23,6 +23,11 @@ struct Drone {
     int nextRetryFrame = 0;    // While holding, the frame at which re-routing is next attempted
 };
 
+// Sensor radius of a drone, in cells, from its role: sweep drones carry the downward thermal camera that maps the
+// fire front (SWEEP_SENSOR_RADIUS), ACO drones the wide-area hazard-search payload (ACO_SENSOR_RADIUS). See
+// config.h, "Sensor payloads". A returning drone keeps its role's payload.
+inline float sensorRadius(const Drone& d) { return d.isACO ? ACO_SENSOR_RADIUS : SWEEP_SENSOR_RADIUS; }
+
 size_t nearestWaypoint(const std::vector<Vec2>& route, Vec2 p);
 
 // Fly at DRONE_SPEED x d.speedScale: first the fire-safe transit path (if any), then round the looping route.

@@ -416,10 +416,12 @@ distances they had on the original 30 m cells:
 | MIN_FIRE_DISTANCE | 300 m (30 cells) | Survey standoff for sweeps and points of interest |
 | HARD_MIN_FIRE_DISTANCE | 90 m (9 cells) | Flight legs may cut inside the standoff, but never closer than this |
 | SEARCH_DISTANCE | 2100 m (210 cells) | Outer edge of the ACO search area |
-| SENSOR_RADIUS | 60 m (6 cells) | Sensor swath half-width |
+| SWEEP_SENSOR_RADIUS | 50 m (5 cells) | Sweep payload (downward thermal camera) swath half-width |
+| ACO_SENSOR_RADIUS | 300 m (30 cells) | ACO payload (wide-area hazard search) detection radius |
+| SWEEP_SIDELAP | 15 % | Least overlap between neighbouring sweep swaths |
 | DRONE_SPEED_MPS | 16.5 m/s (16.5 cells per 10 s tick) | Drone ground speed |
 | TARGET_REGION_CELLS | 630 x 630 m (4050 cells) | Voronoi region size target |
-| LANE_SPACING | 120 m (12 cells) | Most distance between sweep lanes along the perimeter line |
+| LANE_SPACING | 80 m (8 cells) | Most distance between sweep lanes along the perimeter line (one swath less the sidelap, rounded down) |
 | MAX_SWEEP_LAP_S | 20 min | Longest sweep lap (closed route of one sector, incl. the leg back to the start) |
 | SWEEP_LAP_MARGIN | 0.9 | Sectors are first sized to 90 % of the lap limit, leaving room for fire detours |
 | MIN_SWEEP_DRONES, MAX_SWEEP_DRONES | 3, 10 | Range of the sweep fleet |
@@ -435,16 +437,25 @@ swept by the sweep drones. From 1.2 km out to 2.1 km is the outer zone, covered 
 of interest per Voronoi region. Only the outer zone is split into Voronoi regions; the inner band is not
 segmented (the sweep lanes and sectors cover it).
 
+**Sensor payloads.** The two roles carry different payloads, so each has its own sensor radius (`config.h`,
+"Sensor payloads"). Sweep drones carry a downward-looking radiometric thermal camera that maps the fire front;
+for an M30T-class camera (640 x 512, 46 deg horizontal field of view) at the 120 m height limit the swath is
+about 100 m, so `SWEEP_SENSOR_RADIUS` is 50 m. Lanes are laid one swath less a 15 % sidelap apart, rounded down to
+whole cells (80 m). ACO drones carry a gimballed wide-area RGB + thermal payload that searches round the drone for
+hazards such as spot fires; `ACO_SENSOR_RADIUS` (300 m) is a detection range: a 1 m spot fire still covers 2
+thermal pixels at about 380 m, and 300 m is the circle inscribed in a 630 m Voronoi region round its point of
+interest. Only the sweep radius affects the plan (lane spacing and coverage); the ACO radius is drawn on screen.
+
 **Sweep lanes.** The 1.2 km line is traced from the distance field into ordered closed loops (marching squares;
 one loop per separate fire, all anticlockwise round the fire). Lanes are seeded evenly along each loop, at most
-120 m apart, and run straight in down the distance gradient, i.e. at right angles to the nearest fire edge,
+80 m apart, and run straight in down the distance gradient, i.e. at right angles to the nearest fire edge,
 keeping the parts inside the band (normally down to the 300 m standoff). On convex stretches lanes converge as
 they go in; that overlap is accepted. In concave bays they spread apart, so short gap-fill lanes are added
 until every inner cell is within the sensor radius of a lane.
 
 **Sectors.** Each sweep drone owns a contiguous run of lanes along the perimeter line, flown as a closed loop,
 lanes alternately inward and outward. Borders fall halfway between two lanes, so each sector's first lane is
-60 m inside it. Drones may fly across other drones' sectors in transit, on re-routes, on fire detours and on the
+40 m inside it. Drones may fly across other drones' sectors in transit, on re-routes, on fire detours and on the
 way home; only survey lanes are exclusive. After each re-plan sectors are matched to drones by the land they
 shared before, so a drone keeps its side of the fire, and each drone joins its route at the nearest waypoint.
 
@@ -455,10 +466,13 @@ builds and times the real routes and adds a drone if a lap is still over 20 minu
 
 | Fire across | Perimeter line | Sweep drones |
 |---|---|---|
-| New fire | 7.6 km | 4 |
-| 1 km | 10.7 km | 6 |
-| 2 km | 13.8 km | 8 |
-| 3 km | 17.0 km | 10 (maximum) |
+| New fire | 7.6 km | 6 |
+| 1 km | 10.7 km | 8 |
+| 2 km | 13.8 km | 10 |
+| 3 km | 17.0 km | 10 (maximum; laps ~23 min, over the cap) |
+
+(With the 80 m lane spacing of the 50 m sweep payload, there are 1.5 times as many lanes as at the old 120 m, so
+each fire needs about two more sweep drones and fires much over 2 km across outgrow the 10-drone maximum.)
 
 A long, wind-driven fire has a longer perimeter line than a round one of the same width and needs more.
 

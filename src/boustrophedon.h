@@ -14,11 +14,11 @@
 // live-fire standoff. A sweep drone flies a contiguous run of lanes, alternately inward and outward.
 // ============================================================================
 
-// A cell counts as seen by a lane when its centre is within this distance of the lane: the sensor radius
-// plus half a cell, i.e. the sensor footprint reaches the cell. Lanes 120 m (2 sensor radii) apart then leave
-// no cell unseen between them on straight stretches; without the half cell, cells exactly midway would be
-// missed by rounding and gap fill would add pointless lanes all along the perimeter line.
-constexpr float LANE_COVER_RADIUS = SENSOR_RADIUS + 0.5f;
+// A cell counts as seen by a lane when its centre is within this distance of the lane: the SWEEP payload's
+// sensor radius plus half a cell, i.e. the sensor footprint reaches the cell. Lanes are LANE_SPACING (80 m) apart,
+// less than one 100 m swath, so neighbouring swaths overlap and no cell between them is unseen on straight
+// stretches; the half cell stops cells at the very edge of a swath being missed by rounding.
+constexpr float LANE_COVER_RADIUS = SWEEP_SENSOR_RADIUS + 0.5f;
 
 // Lays one lane per seed along each perimeter-line loop, in order round each loop (lane.loop = loop index).
 // zone: per-cell zone from the planner (1 = inner band). Seeds whose straight line never meets the band (the
@@ -26,7 +26,7 @@ constexpr float LANE_COVER_RADIUS = SENSOR_RADIUS + 0.5f;
 std::vector<SweepLane> layLanes(const std::vector<std::vector<Vec2>>& loops, const DistanceTransform& perimEdt,
                                 const std::vector<std::uint8_t>& zone);
 
-// Gap fill. Where the fire edge is concave (bays), lanes seeded 120 m apart on the perimeter line spread apart
+// Gap fill. Where the fire edge is concave (bays), lanes seeded LANE_SPACING (80 m) apart on the perimeter line spread apart
 // as they go in, leaving inner cells that no lane sees. For each patch of such cells this adds a short lane
 // through the patch, pointing the same way (down the distance-field gradient), clipped to the band, and
 // inserts it in the sequence next to the main lane it sits closest to. Repeats until every inner cell inside
