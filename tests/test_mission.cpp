@@ -625,6 +625,91 @@ TEST(perimeter_line_reused_only_while_the_perimeter_holds) {
                 traced.empty() ? size_t(0) : traced[0].size());
 }
 
+// While the perimeter holds, Step 1 of planMission copies the previous plan's zones and re-classifies only the
+// cells inside the live field's window (now or at the previous plan). The zones, the band and outer cell lists
+// and everything planned from them must be exactly what classifying the whole window gives. Checked on a chain
+// of re-plans (each reusing the one before, the way the controller does, with recycled buffers) as the fire
+// grows inside the perimeter with the app's incremental live field, and with a range-limited exact live field
+// whose fire moves about inside the perimeter, so the live window shifts and shrinks as well as grows.
+TEST(zone_reuse_matches_full_classification) {
+    auto samePoints = [](const std::vector<Vec2>& a, const std::vector<Vec2>& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) if (a[i].x != b[i].x || a[i].y != b[i].y) return false;
+        return true;
+    };
+    auto fleetAfter = [](const MissionPlan* prev, MissionPlan* recycle) {
+        SweepFleet fleet;
+        for (int i = 0; i < SWEEP_DRONES; ++i) { fleet.ids.push_back(i); fleet.positions.push_back(Vec2(0.5f, GRID_HEIGHT - 0.5f)); }
+        fleet.previous = prev;
+        fleet.perimeterUnchanged = prev != nullptr;
+        fleet.recycle = recycle;
+        return fleet;
+    };
+    int replans = 0, differences = 0;
+    long long dirtyCells = 0, windowCells = 0;
+    for (const bool incremental : { true, false }) {
+        // The committed perimeter stays that of a large fire; the live fires all lie inside it
+        const std::vector<std::uint8_t> committed = discFire(CX, CY, 80);
+        Perimeter perim(G, committed);
+        DistanceTransform live = incremental
+            ? DistanceTransform(GRID_WIDTH, GRID_HEIGHT, LIVE_EDT_RANGE, DistanceTransform::Mode::IncrementalClamped)
+            : DistanceTransform(GRID_WIDTH, GRID_HEIGHT, LIVE_EDT_RANGE);
+        // Live fires: growing discs (incremental), or discs and a bay wandering about (exact)
+        std::vector<std::vector<std::uint8_t>> fires;
+        if (incremental) {
+            for (int r : { 10, 20, 35, 50, 70 }) fires.push_back(discFire(CX - 5, CY + 3, r));
+        }
+        else {
+            fires = { discFire(CX - 40, CY - 30, 25), discFire(CX + 45, CY + 20, 30), discFire(CX, CY, 15),
+                      discFire(CX - 10, CY + 40, 35), discFire(CX + 30, CY - 35, 20) };
+        }
+        MissionPlan prev, spare;
+        bool havePrev = false;
+        for (const auto& fire : fires) {
+            live.compute(fire);
+            SafePlanner sp(live);
+            // Reusing: previous plan's zones, recycled buffers (as MissionController does)
+            std::mt19937 rngA(2024);
+            MissionPlan reused = planMission(live, perim.distance(), sp, rngA, fleetAfter(havePrev ? &prev : nullptr, &spare));
+            // Reference: the same previous plan, but marked as having no classification to reuse
+            MissionPlan noZones = prev;
+            noZones.zonePerimVersion = 0;
+            std::mt19937 rngB(2024);
+            const MissionPlan full = planMission(live, perim.distance(), sp, rngB, fleetAfter(havePrev ? &noZones : nullptr, nullptr));
+
+            differences += reused.zone != full.zone;
+            differences += reused.bandCells != full.bandCells;
+            differences += reused.outerCells != full.outerCells;
+            differences += reused.label != full.label;
+            differences += reused.owner != full.owner;
+            differences += reused.sectorDrone != full.sectorDrone;
+            differences += !sameLanes(reused.lanes, full.lanes);
+            differences += !samePoints(reused.acoTour, full.acoTour);
+            differences += reused.sweepRoutes.size() != full.sweepRoutes.size();
+            for (size_t r = 0; r < std::min(reused.sweepRoutes.size(), full.sweepRoutes.size()); ++r)
+                differences += !samePoints(reused.sweepRoutes[r], full.sweepRoutes[r]);
+            // The lists really are the zone map's cells in scan order
+            int listed = 0;
+            for (int i = 0; i < N; ++i) listed += full.zone[i] != 0;
+            CHECK(listed == static_cast<int>(full.bandCells.size() + full.outerCells.size()));
+            CHECK(std::is_sorted(full.bandCells.begin(), full.bandCells.end()));
+            if (havePrev) {
+                const GridRect d = live.window().unite(prev.zoneLiveWindow), w = reused.bounds;
+                dirtyCells += static_cast<long long>(d.x1 - d.x0) * (d.y1 - d.y0);
+                windowCells += static_cast<long long>(w.x1 - w.x0) * (w.y1 - w.y0);
+            }
+            ++replans;
+            spare = std::move(prev);
+            prev = std::move(reused);
+            havePrev = true;
+        }
+    }
+    std::printf("  (%d re-plans, %d differences; re-classified %.0f %% of the window's cells)\n", replans, differences,
+                windowCells > 0 ? 100.0 * dirtyCells / windowCells : 0.0);
+    CHECK(differences == 0);
+    CHECK(windowCells > 0 && dirtyCells < windowCells);   // The reuse really skipped cells
+}
+
 // The ACO count follows the one-drone loop time: each point is revisited within ACO_REVISIT_S
 TEST(aco_count_follows_the_revisit_time) {
     for (int r : { 1, 100, 200 }) {

@@ -26,6 +26,18 @@ public:
     //    Callers must treat empty as "do not fly there"; it is never replaced by a straight line.
     std::vector<Vec2> leg(Vec2 a, Vec2 b);
 
+    // True if A* could get from cell a to cell b (grid indices of flyable cells), i.e. both lie in the same
+    // connected piece of flyable space. Brings the flyable bitmap and its component labels up to date first.
+    // Used by leg() to give up early on goals cut off by fire; public so the tests can check it.
+    bool sameFlyableComponent(int a, int b);
+
+    // Cells A* expanded in the last leg() that ran a search (0 if the straight line was clear). For tests.
+    long lastSearchExpansions() const { return lastExpansions_; }
+
+    // A* expansions after which leg() checks whether the goal is reachable at all (see safe_planner.cpp). Short
+    // searches never pay for the check; a cut-off goal stops here instead of flooding the whole map.
+    static constexpr long COMPONENT_CHECK_AFTER = 16384;
+
 private:
     int snap(Vec2 p) const;                 // Nearest flyable cell to p, or -1 if none within 40 cells
     void refreshFlyable();                  // Brings fly_ up to date with the live distance field (see below)
@@ -63,4 +75,17 @@ private:
     bool flyBuilt_ = false;
     std::uint64_t flyVersion_ = 0;          // edt_.version() that fly_ matches
     GridRect flyWin_;                       // Window of the field fly_ was last built from
+
+    // Connected pieces of flyable space (see sameFlyableComponent), labelled run by run: each row's maximal runs
+    // of flyable cells, joined by union-find to the runs they touch in the row above. Rebuilt lazily, only when
+    // a long search asks and fly_ has changed since (compVersion_).
+    void refreshComponents();
+    int runOf(int cell) const;              // Index of the run holding (flyable) cell, or -1
+    int findRoot(int r);                    // Union-find root of run r (with path halving)
+    std::vector<int> runX0_, runX1_;        // Run r covers cells [runX0_[r], runX1_[r]) of its row
+    std::vector<int> rowFirstRun_;          // Runs of row y are rowFirstRun_[y] .. rowFirstRun_[y + 1] - 1
+    std::vector<int> runParent_;            // Union-find parent of each run
+    bool compBuilt_ = false;
+    std::uint64_t compVersion_ = 0;         // flyVersion_ the labels match
+    long lastExpansions_ = 0;               // See lastSearchExpansions()
 };

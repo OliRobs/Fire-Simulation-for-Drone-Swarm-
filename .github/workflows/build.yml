@@ -9,14 +9,23 @@ jobs:
   # Ubuntu 24.04 packages SFML 2.6.1 and GDAL 3.8, the versions this project targets.
   linux:
     runs-on: ubuntu-24.04
+    # A normal run takes a few minutes; this stops a hung step (e.g. a stalled apt mirror) holding a runner for 6 h
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Ubuntu mirrors sometimes answer 503 for a minute or two: apt retries each download (Acquire::Retries) and
+      # the whole step is tried up to three times. --no-install-recommends skips packages the build doesn't need
+      # (smaller and faster download; the build and tests were checked with it).
       - name: Install SFML 2.6 and GDAL
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libsfml-dev libgdal-dev
+          for attempt in 1 2 3; do
+            sudo apt-get update -o Acquire::Retries=3 &&
+            sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 libsfml-dev libgdal-dev && exit 0
+            echo "apt failed (attempt $attempt), retrying in 20 s"; sleep 20
+          done
+          exit 1
 
       - name: Configure CMake
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -47,6 +56,7 @@ jobs:
   # and vcpkg's SFML is now version 3, which this code doesn't support.
   windows:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
