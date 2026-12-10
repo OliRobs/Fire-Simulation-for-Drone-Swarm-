@@ -51,6 +51,13 @@ struct MissionPlan {
     GridRect bounds;                               // Every cell with zone != 0 (so every labelled cell) lies inside
     std::vector<Region> regions;
 
+    // --- Zone classification, kept so the next re-plan can reuse it (planMission, Step 1) ---
+    std::vector<int> bandCells;                    // Inner-band cells (zone 1), in scan (increasing index) order
+    std::vector<int> outerCells;                   // Outer-zone cells (zone 2), in scan order
+    std::uint64_t zonePerimVersion = 0;            // perimEdt.version() the zones were classified from (0 = none)
+    GridRect zoneLiveWindow;                       // liveEdt.window() at that time: outside it the live field
+                                                   // read "very far" (INF), so it had no say in the zones there
+
     // --- Sweep ---
     std::vector<std::vector<Vec2>> perimeterLoops; // Perimeter line, as traced (tracePerimeterLine)
     std::uint64_t perimeterLoopsVersion = 0;       // perimEdt.version() the loops were traced from (0 = not

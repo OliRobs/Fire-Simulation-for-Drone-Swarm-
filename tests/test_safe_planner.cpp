@@ -274,6 +274,155 @@ SLOW_TEST(astar_matches_original_planner) {
     CHECK(detours > 50);   // The legs really exercise A*
 }
 
+// ----------------------------------------------------------------------------
+// Fire masks with pockets of flyable space cut off by fire, for the component tests below: a ring with a
+// flyable hole, a ring touching the grid edge (so the outside is split along the edge too), two rings side by
+// side, and a C shape whose gap is just wide enough (or not) for A* to get through.
+namespace {
+    std::vector<std::uint8_t> ringFire(int cx, int cy, int rIn, int rOut) {
+        std::vector<std::uint8_t> m(N, 0);
+        for (int y = 0; y < GRID_HEIGHT; ++y)
+            for (int x = 0; x < GRID_WIDTH; ++x) {
+                const int r2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                if (r2 >= rIn * rIn && r2 <= rOut * rOut) m[at(x, y)] = 1;
+            }
+        return m;
+    }
+    std::vector<std::vector<std::uint8_t>> pocketFires() {
+        std::vector<std::vector<std::uint8_t>> fires;
+        fires.push_back(ringFire(CX, CY, 28, 32));                   // Flyable hole in the middle
+        fires.push_back(ringFire(20, CY, 30, 34));                   // Ring cut by the left edge
+        auto two = ringFire(CX - 100, CY, 30, 34);
+        const auto other = ringFire(CX + 100, CY + 20, 40, 45);
+        for (int i = 0; i < N; ++i) two[i] |= other[i];
+        fires.push_back(two);
+        for (int gap : { 6, 30 }) {                                  // C shapes: gap closed / open after standoff
+            auto c = ringFire(CX, CY, 40, 44);
+            for (int y = CY - gap / 2; y <= CY + gap / 2; ++y)
+                for (int x = CX + 30; x <= CX + 50; ++x) c[at(x, y)] = 0;
+            fires.push_back(c);
+        }
+        // Scattered spot fires: their no-fly discs leave a maze of small pockets, including pockets that touch
+        // only corner to corner (A* can't squeeze through those, so they must count as separate pieces)
+        std::vector<std::uint8_t> spots(N, 0);
+        std::mt19937 rng(7);
+        std::uniform_int_distribution<int> off(-150, 150);
+        for (int k = 0; k < 700; ++k) spots[at(CX + off(rng), CY + off(rng))] = 1;
+        fires.push_back(spots);
+        return fires;
+    }
+}
+
+// SafePlanner::sameFlyableComponent labels runs of flyable cells instead of flooding cells. It must say "same
+// piece" exactly when a brute-force flood with A*'s own moves (8 directions, no corner cutting, through cells
+// that pass cellOk) gets from one cell to the other. Checked on the pocket fires, with the app's range-limited
+// incremental live field (small window, so the margins outside it are labelled without being read) and the
+// whole-grid field, for random pairs of cells and for pairs inside, outside and across each pocket.
+SLOW_TEST(flyable_components_match_a_flood_fill) {
+    std::mt19937 rng(11);
+    std::uniform_int_distribution<int> cell(0, N - 1);
+    long long pairs = 0, sameCount = 0, wrong = 0;
+    for (const bool limited : { true, false }) {
+        for (const auto& fire : pocketFires()) {
+            DistanceTransform live = limited
+                ? DistanceTransform(GRID_WIDTH, GRID_HEIGHT, LIVE_EDT_RANGE, DistanceTransform::Mode::IncrementalClamped)
+                : DistanceTransform(GRID_WIDTH, GRID_HEIGHT);
+            live.compute(fire);
+            SafePlanner sp(live);
+            // Brute force: label every flyable cell by flooding with A*'s moves
+            std::vector<int> label(N, -1);
+            int labels = 0;
+            for (int start = 0; start < N; ++start) {
+                if (label[start] >= 0 || !sp.cellOk(start % GRID_WIDTH, start / GRID_WIDTH)) continue;
+                std::vector<int> stack{ start };
+                label[start] = labels;
+                while (!stack.empty()) {
+                    const int c = stack.back(); stack.pop_back();
+                    const int cx = c % GRID_WIDTH, cy = c / GRID_WIDTH;
+                    for (int d = 0; d < NUM_DIRS; ++d) {
+                        const int nx = cx + DX[d], ny = cy + DY[d];
+                        if (!sp.cellOk(nx, ny)) continue;
+                        if (DX[d] != 0 && DY[d] != 0 && (!sp.cellOk(cx + DX[d], cy) || !sp.cellOk(cx, cy + DY[d]))) continue;
+                        const int v = ny * GRID_WIDTH + nx;
+                        if (label[v] >= 0) continue;
+                        label[v] = labels;
+                        stack.push_back(v);
+                    }
+                }
+                ++labels;
+            }
+            // Pairs: random flyable cells, plus cells picked near each pocket so "different piece" comes up often
+            std::vector<int> picks;
+            while (picks.size() < 300) { const int c = cell(rng); if (label[c] >= 0) picks.push_back(c); }
+            std::uniform_int_distribution<int> near(-150, 150);   // And among the spot fires' pockets
+            while (picks.size() < 600) {
+                const int c = at(CX + near(rng), CY + near(rng));
+                if (label[c] >= 0) picks.push_back(c);
+            }
+            for (int dx = -60; dx <= 60; dx += 3)
+                for (const int cx : { CX, CX - 100, CX + 100, 20 })
+                    if (cx + dx >= 0 && cx + dx < GRID_WIDTH && label[at(cx + dx, CY)] >= 0) picks.push_back(at(cx + dx, CY));
+            for (size_t i = 0; i < picks.size(); ++i)
+                for (size_t j = i + 1; j < picks.size(); j += 7) {
+                    const bool expect = label[picks[i]] == label[picks[j]];
+                    wrong += sp.sameFlyableComponent(picks[i], picks[j]) != expect;
+                    sameCount += expect;
+                    ++pairs;
+                }
+            // A cell in the no-fly zone is in no piece at all
+            CHECK(!sp.sameFlyableComponent(at(CX, CY + 42), at(CX, CY + 42)) || label[at(CX, CY + 42)] >= 0);
+        }
+    }
+    std::printf("  (%lld pairs, %lld in the same piece, %lld wrong)\n", pairs, sameCount, wrong);
+    CHECK(wrong == 0);
+    CHECK(sameCount > 0 && sameCount < pairs);   // Both answers really came up
+}
+
+// A search for a goal cut off by fire now stops after SafePlanner::COMPONENT_CHECK_AFTER expansions instead of
+// flooding the map. Every leg must still be exactly the original planner's (empty where it was empty, the same
+// detour otherwise, including long detours that run past the check), and the cut-off ones must stop early.
+// Also run after the fire grows, so the labels have to follow the bitmap.
+SLOW_TEST(astar_gives_up_early_on_cut_off_goals_with_the_same_legs) {
+    std::mt19937 rng(23);
+    std::uniform_real_distribution<float> px(1.0f, GRID_WIDTH - 1.0f), py(1.0f, GRID_HEIGHT - 1.0f);
+    int legs = 0, cutOff = 0, longDetours = 0, different = 0, stoppedLate = 0;
+    for (const bool limited : { true, false }) {
+        DistanceTransform live = limited
+            ? DistanceTransform(GRID_WIDTH, GRID_HEIGHT, LIVE_EDT_RANGE, DistanceTransform::Mode::IncrementalClamped)
+            : DistanceTransform(GRID_WIDTH, GRID_HEIGHT);
+        SafePlanner fast(live);                  // The same planner throughout, so labels must be refreshed
+        ref::OriginalPlanner original(live);
+        std::vector<std::uint8_t> grown(N, 0);   // The incremental field needs a fire that only grows
+        for (const auto& fire : pocketFires()) {
+            std::vector<std::uint8_t> f = fire;
+            if (limited) { for (int i = 0; i < N; ++i) grown[i] |= fire[i]; f = grown; }
+            live.compute(f);
+            // (Kept short: the original planner floods most of the map for every cut-off goal, ~0.2 s each)
+            for (int k = 0; k < 10; ++k) {
+                // Goals: every fourth one at the centre of a pocket (cut off unless the C is open), the rest random
+                const Vec2 a(px(rng), py(rng));
+                const Vec2 b = k % 4 == 0 ? Vec2(CX + 0.5f, CY + 0.5f) : Vec2(px(rng), py(rng));
+                const std::vector<Vec2> p = fast.leg(a, b), q = original.leg(a, b);
+                bool same = p.size() == q.size();
+                for (size_t i = 0; same && i < p.size(); ++i) same = p[i].x == q[i].x && p[i].y == q[i].y;
+                different += !same;
+                if (q.empty() && fast.lastSearchExpansions() > 0) {
+                    ++cutOff;
+                    stoppedLate += fast.lastSearchExpansions() > SafePlanner::COMPONENT_CHECK_AFTER;
+                }
+                longDetours += !q.empty() && fast.lastSearchExpansions() > SafePlanner::COMPONENT_CHECK_AFTER;
+                ++legs;
+            }
+        }
+    }
+    std::printf("  (%d legs, %d cut off, %d long detours past the check; %d differ, %d cut-off searches ran on)\n",
+                legs, cutOff, longDetours, different, stoppedLate);
+    CHECK(different == 0);
+    CHECK(cutOff > 5);         // Cut-off goals really came up...
+    CHECK(stoppedLate == 0);   // ...and every one stopped at the check
+    CHECK(longDetours > 0);    // Reachable goals beyond the check still found the same way
+}
+
 // lineClear skips samples that the distance field proves are clear (see SafePlanner::lineClear). It must give
 // exactly the answer of the original loop that tests every sample (ref::OriginalPlanner::lineClear), for every
 // kind of field a planner can be given: the app's incremental clamped live field (also after the fire grows, so
