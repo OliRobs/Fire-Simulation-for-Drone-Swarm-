@@ -39,6 +39,12 @@ void stampLaneCoverage(const SweepLane& lane, const GridRect& area, std::vector<
 int fillCoverageGaps(std::vector<SweepLane>& lanes, const DistanceTransform& perimEdt,
                      const std::vector<std::uint8_t>& zone, const GridRect& area);
 
+// The gap fill's first scan: appends to `out`, in increasing order, the local index (y - area.y0) * width +
+// (x - area.x0) of every cell of `area` with zone == 1 (zone has rows of W cells) and covered == 0 (covered is a
+// local bitmap of `area`). Tests 8 cells per step; public so the tests can check it against the per-cell loop.
+void findUnseenInnerCells(const std::vector<std::uint8_t>& zone, int W, const GridRect& area,
+                          const std::vector<std::uint8_t>& covered, std::vector<int>& out);
+
 // Waypoints of the sector made of lanes[first..last] (inclusive, in sequence order): the first lane flown
 // inward, the next outward, and so on, each step to the next lane flown from whichever end the drone is at.
 // The closing leg back to the start is not included (safeLoop adds it).

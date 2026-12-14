@@ -505,6 +505,80 @@ TEST(gap_fill_matches_full_window_scan) {
     CHECK(totalAdded > 0);   // The fires really exercise the gap fill
 }
 
+// ----------------------------------------------------------------------------
+// The gap fill's first scan now tests 8 cells per step (findUnseenInnerCells). It must give exactly the cells,
+// in exactly the order, of the original one-byte-at-a-time loop (kept below word for word).
+//  - Random maps: every byte value 0-255 in both maps (so the word test meets every borrow pattern), mixed with
+//    runs of real-looking values (zone 1, covered 0 or 1), on areas of every width 0-40 cells (whole groups of 8,
+//    leftovers, both) at odd offsets in a 61-cell-wide grid.
+//  - The planner's own data: the zone map and the lane coverage of each test fire's real window.
+// ----------------------------------------------------------------------------
+namespace ref {
+    // Original (pre-2026-12-14) candidate scan from fillCoverageGaps, word for word
+    std::vector<int> unseenInnerCellsOriginal(const std::vector<std::uint8_t>& zone, int W, const GridRect& area,
+                                              const std::vector<std::uint8_t>& covered) {
+        const int w = area.x1 - area.x0, h = area.y1 - area.y0;
+        std::vector<int> candidates;
+        for (int y = 0; y < h; ++y) {
+            const std::uint8_t* zoneRow = zone.data() + static_cast<size_t>(area.y0 + y) * W + area.x0;
+            for (int x = 0; x < w; ++x) {
+                if (zoneRow[x] == 1 && !covered[y * w + x]) candidates.push_back(y * w + x);
+            }
+        }
+        return candidates;
+    }
+}   // namespace ref
+
+TEST(gap_fill_word_scan_matches_byte_scan) {
+    // --- Random byte maps on a small grid ---
+    std::mt19937 rng(20261214);
+    constexpr int W = 61, H = 23;
+    int cases = 0, found = 0;
+    for (int trial = 0; trial < 400; ++trial) {
+        // Each trial picks how "realistic" its bytes are: 0 = any value, 1 = mostly band / seen values
+        const bool anyByte = (trial % 2 == 0);
+        std::vector<std::uint8_t> zone(static_cast<size_t>(W) * H);
+        for (std::uint8_t& z : zone) z = anyByte ? static_cast<std::uint8_t>(rng() & 0xFF)
+                                                 : static_cast<std::uint8_t>(rng() % 4 == 0 ? rng() % 3 : 1);
+        const int x0 = static_cast<int>(rng() % 15), y0 = static_cast<int>(rng() % 5);
+        const int w = trial % 41;                                  // Widths 0..40, every remainder mod 8
+        const int h = 1 + static_cast<int>(rng() % (H - y0));
+        const GridRect area{ x0, y0, std::min(W, x0 + w), y0 + h };
+        const int aw = area.x1 - area.x0;
+        std::vector<std::uint8_t> covered(static_cast<size_t>(aw) * h);
+        for (std::uint8_t& c : covered) c = anyByte ? static_cast<std::uint8_t>(rng() & 0xFF)
+                                                    : static_cast<std::uint8_t>(rng() % 3 == 0);
+        std::vector<int> fast;
+        findUnseenInnerCells(zone, W, area, covered, fast);
+        const std::vector<int> original = ref::unseenInnerCellsOriginal(zone, W, area, covered);
+        CHECK(fast == original);
+        ++cases;
+        found += static_cast<int>(original.size());
+    }
+
+    // --- The planner's real zone map and lane coverage on the test fires ---
+    int fireCells = 0;
+    for (const auto& fire : exactnessFires()) {
+        SweepSetup s(fire);
+        const GridRect& area = s.plan.bounds;
+        const int w = area.x1 - area.x0, h = area.y1 - area.y0;
+        const std::vector<SweepLane> lanes = layLanes(tracePerimeterLine(s.perim.distance()), s.perim.distance(),
+                                                      s.plan.zone);
+        std::vector<std::uint8_t> covered(static_cast<size_t>(w) * h, 0);
+        for (const SweepLane& l : lanes) stampLaneCoverage(l, area, covered);
+        std::vector<int> fast;
+        findUnseenInnerCells(s.plan.zone, s.perim.distance().grid().width, area, covered, fast);
+        const std::vector<int> original = ref::unseenInnerCellsOriginal(s.plan.zone, s.perim.distance().grid().width,
+                                                                        area, covered);
+        CHECK(fast == original);
+        fireCells += static_cast<int>(original.size());
+    }
+    std::printf("  (%d random areas, %d candidates; %d unseen inner cells on the test fires; all identical)\n",
+                cases, found, fireCells);
+    CHECK(found > 0);
+    CHECK(fireCells > 0);   // The fires really leave gaps for the scan to find
+}
+
 // Original (pre-2026-11-22) ownership flood, kept word for word: seed every cell a lane run passes over, then
 // breadth-first through the band, bounds-testing every neighbour. The last stage of buildOwnerMap (band cells cut
 // off from every lane go to the nearest lane) is unchanged and left out here, so those cells stay -1.
