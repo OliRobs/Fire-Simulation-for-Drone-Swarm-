@@ -1,6 +1,7 @@
 #include "boustrophedon.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 // ============================================================================
@@ -326,6 +327,53 @@ std::vector<SweepLane> layLanes(const std::vector<std::vector<Vec2>>& loops, con
 }
 
 // ----------------------------------------------------------------------------
+// Unseen Inner Cells (the gap fill's first scan)
+// ----------------------------------------------------------------------------
+// Appends to `out`, in increasing order, the local index (y - area.y0) * width + (x - area.x0) of every cell of
+// `area` that is in the inner band (zone == 1) and not covered (covered == 0). `zone` is the whole-grid zone map
+// with rows of W cells; `covered` is the gap fill's local bitmap for `area`.
+//
+// Why: this scan used to test every cell of the planner's window one byte at a time, and was three quarters of
+// the gap fill's own work (about 1.4 M instructions per re-plan) although very few cells pass: most of the window
+// is fire, outer zone or band already seen by a lane. It now looks at 8 cells per step. Each step loads 8 zone
+// bytes and 8 covered bytes as two 64-bit words and builds
+//     v = (zone XOR 0x0101...01) OR covered,
+// whose byte k is zero exactly when cell k has zone == 1 and covered == 0, i.e. is a candidate. The standard
+// "has a zero byte" test, (v - 0x0101...01) AND NOT v AND 0x8080...80, is non-zero whenever some byte of v is
+// zero (it can never miss one), so a group that fails it holds no candidate and is skipped whole. A group that
+// passes it is checked again cell by cell with the original test, so every candidate is still found, none is
+// added, and they come out in the same increasing order. The byte order of the loads does not matter, since
+// the word test only decides whether to look closer. Cells left over at the end of a row (fewer than 8) use the
+// original test directly. tests/test_sweep_lanes.cpp checks the result against the original loop
+// (gap_fill_word_scan_matches_byte_scan).
+// ----------------------------------------------------------------------------
+void findUnseenInnerCells(const std::vector<std::uint8_t>& zone, int W, const GridRect& area,
+                          const std::vector<std::uint8_t>& covered, std::vector<int>& out) {
+    constexpr std::uint64_t ONES  = 0x0101010101010101ULL;   // 0x01 in every byte
+    constexpr std::uint64_t HIGHS = 0x8080808080808080ULL;   // Top bit of every byte
+    const int w = area.x1 - area.x0, h = area.y1 - area.y0;
+    for (int y = 0; y < h; ++y) {
+        const std::uint8_t* zoneRow = zone.data() + static_cast<size_t>(area.y0 + y) * W + area.x0;
+        const std::uint8_t* coveredRow = covered.data() + static_cast<size_t>(y) * w;
+        const int base = y * w;   // Local index of the row's first cell
+        int x = 0;
+        // --- 8 cells at a time ---
+        for (; x + 8 <= w; x += 8) {
+            std::uint64_t z, c;
+            std::memcpy(&z, zoneRow + x, 8);       // memcpy: an unaligned load without breaking aliasing rules
+            std::memcpy(&c, coveredRow + x, 8);
+            const std::uint64_t v = (z ^ ONES) | c;               // Byte is 0 exactly for a candidate cell
+            if (((v - ONES) & ~v & HIGHS) == 0) continue;         // No zero byte: no candidate among these 8
+            for (int k = x; k < x + 8; ++k)                       // Some candidate: original per-cell test
+                if (zoneRow[k] == 1 && !coveredRow[k]) out.push_back(base + k);
+        }
+        // --- The last few cells of the row ---
+        for (; x < w; ++x)
+            if (zoneRow[x] == 1 && !coveredRow[x]) out.push_back(base + x);
+    }
+}
+
+// ----------------------------------------------------------------------------
 // Gap Fill in Concave Bays
 // ----------------------------------------------------------------------------
 int fillCoverageGaps(std::vector<SweepLane>& lanes, const DistanceTransform& perimEdt,
@@ -346,12 +394,7 @@ int fillCoverageGaps(std::vector<SweepLane>& lanes, const DistanceTransform& per
     // starts every flood fill from the same cell as a scan of the whole window, and the flood fill itself is
     // unchanged, so the patches (and the order of the cells in each) are exactly the same as before.
     std::vector<int> candidates;
-    for (int y = 0; y < h; ++y) {
-        const std::uint8_t* zoneRow = zone.data() + static_cast<size_t>(area.y0 + y) * W + area.x0;
-        for (int x = 0; x < w; ++x) {
-            if (zoneRow[x] == 1 && !covered[y * w + x]) candidates.push_back(y * w + x);
-        }
-    }
+    findUnseenInnerCells(zone, W, area, covered, candidates);
     // Flood-fill marks, one byte per window cell: equal to pass + 1 once the cell is in a patch of this pass.
     // Allocated once; a new pass uses a new mark value instead of clearing the array (MAX_PASSES < 255).
     std::vector<std::uint8_t> inPatch(static_cast<size_t>(w) * h, 0);
