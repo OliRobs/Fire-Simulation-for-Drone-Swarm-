@@ -160,6 +160,110 @@ namespace {
         fx0 = static_cast<int>(std::ceil(lo));      // Whole cells inside [lo, hi]
         fx1 = static_cast<int>(std::floor(hi));
     }
+
+    // ------------------------------------------------------------------------
+    // One run of a lane, prepared for stamping (2026-12-21: split out of stampLaneCoverage so that the gap fill's
+    // two-pass version, stampBandCoverage, shares exactly the same arithmetic)
+    // ------------------------------------------------------------------------
+    constexpr float STAMP_MARGIN = 0.1f;                          // Allowance for float rounding, far larger than it
+    constexpr float STAMP_REACH = LANE_COVER_RADIUS + STAMP_MARGIN;   // No sample is within r of a cell further out
+    constexpr float STAMP_REACH2 = STAMP_REACH * STAMP_REACH;
+    // Cells within sqrt(STAMP_INNER2) of the line, and level with the run, are certainly covered (see runSeesCell)
+    constexpr float STAMP_INNER2 = (LANE_COVER_RADIUS - STAMP_MARGIN) * (LANE_COVER_RADIUS - STAMP_MARGIN)
+                                   - 0.25f * RAY_STEP * RAY_STEP;
+
+    struct StampRun {
+        Vec2 a, b;              // End points
+        Vec2 dir;               // Unit vector from a to b
+        float len;              // Length, cells
+        int steps;              // Sampled at s = 0 .. steps
+        float samplesPerCell;   // Sample index advance per cell along the run
+
+        // Sample point s: the original expression, so it is the same float point wherever it is worked out
+        Vec2 sample(int s) const { return a + (b - a) * (static_cast<float>(s) / steps); }
+    };
+
+    // ------------------------------------------------------------------------
+    // Is the centre of cell (x, y) within LANE_COVER_RADIUS of one of the run's samples?
+    // ------------------------------------------------------------------------
+    // The exact per-cell test described above stampLaneCoverage: same answer as trying every sample.
+    bool runSeesCell(const StampRun& run, int x, int y) {
+        constexpr float r2 = LANE_COVER_RADIUS * LANE_COVER_RADIUS;
+        const Vec2 p(x + 0.5f, y + 0.5f), rel = p - run.a;
+        const float across = rel.x * run.dir.y - rel.y * run.dir.x;    // Signed distance from the run's line
+        const float acrossSq = across * across;
+        if (acrossSq > STAMP_REACH2) return false;                     // Out of reach of every sample
+        const float along = rel.x * run.dir.x + rel.y * run.dir.y;     // Distance along the run from a
+        // Well inside the swath: the nearest sample is at most half a step (RAY_STEP / 2) along from the cell's
+        // projection, so within sqrt(across^2 + (RAY_STEP / 2)^2) <= r - MARGIN of the cell, and the original
+        // float test certainly passes for it. No sample needs testing.
+        if (acrossSq <= STAMP_INNER2 && along >= 0.0f && along <= run.len) return true;
+        // Near the swath's edge or past an end: the samples that could be within r are those within h of the
+        // projection (Pythagoras), as an index range widened by one sample each side and clipped to the run
+        const float h = std::sqrt(STAMP_REACH2 - acrossSq);
+        const float sLo = (along - h) * run.samplesPerCell, sHi = (along + h) * run.samplesPerCell;
+        if (sHi < -1.0f || sLo > run.steps + 1.0f) return false;       // Beyond either end, out of reach
+        const int lo = std::max(0, static_cast<int>(std::floor(sLo)) - 1);
+        const int hi = std::min(run.steps, static_cast<int>(std::ceil(sHi)) + 1);
+        // Try the sample nearest the projection first, then outwards (the order only affects how soon a hit stops
+        // the search, not whether there is one)
+        const int mid = std::clamp(static_cast<int>(std::floor(along * run.samplesPerCell + 0.5f)), lo, hi);
+        for (int k = 0; mid - k >= lo || mid + k <= hi; ++k) {
+            if (mid - k >= lo && sqDist(p, run.sample(mid - k)) <= r2) return true;
+            if (k > 0 && mid + k <= hi && sqDist(p, run.sample(mid + k)) <= r2) return true;
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------------
+    // Walk the rows of a lane's swath
+    // ------------------------------------------------------------------------
+    // For every run of the lane and every row of `area` it could reach, calls
+    //     onRow(run, newRun, y, rx0, rx1, fx0, fx1)
+    // in increasing y within a run (newRun is true on each run's first row). Only cells rx0..rx1 can be within
+    // reach of the run, and cells fx0..fx1 (inside rx0..rx1; none when fx1 < fx0) are certainly covered
+    // (innerRunOfRow). The cells of rx0..rx1 outside fx0..fx1 are the swath's edges: they need runSeesCell.
+    // A run of (nearly) no length has no direction to project onto, so its samples are stamped straight into
+    // `covered` as discs instead.
+    template <class OnRow>
+    void forEachStampRow(const SweepLane& lane, const GridRect& area, std::vector<std::uint8_t>& covered, OnRow onRow) {
+        for (size_t i = 0; i + 1 < lane.pts.size(); i += 2) {
+            StampRun run;
+            run.a = lane.pts[i];
+            run.b = lane.pts[i + 1];
+            const Vec2 a = run.a, b = run.b;
+            run.len = std::sqrt(sqDist(a, b));
+            run.steps = std::max(1, static_cast<int>(std::ceil(run.len / RAY_STEP)));
+            if (run.len < 1e-3f) {
+                for (int s = 0; s <= run.steps; ++s) stampDisc(run.sample(s), area, covered);
+                continue;
+            }
+            run.dir = (b - a) / run.len;
+            run.samplesPerCell = run.steps / run.len;
+            const Vec2 dir = run.dir;
+
+            // Cells whose centres could be within reach: the run's bounding box grown by the reach, clipped to area
+            const int x0 = std::max(area.x0, static_cast<int>(std::floor(std::min(a.x, b.x) - STAMP_REACH)));
+            const int x1 = std::min(area.x1 - 1, static_cast<int>(std::floor(std::max(a.x, b.x) + STAMP_REACH)));
+            const int y0 = std::max(area.y0, static_cast<int>(std::floor(std::min(a.y, b.y) - STAMP_REACH)));
+            const int y1 = std::min(area.y1 - 1, static_cast<int>(std::floor(std::max(a.y, b.y) + STAMP_REACH)));
+            for (int y = y0; y <= y1; ++y) {
+                // On this row, only cells whose distance from the run's line could be within reach need looking at.
+                // That distance is linear in x, so they form one interval; work it out (one cell wider each side, so
+                // rounding here can't drop a cell: the exact per-cell test still decides).
+                int rx0 = x0, rx1 = x1;
+                if (std::fabs(dir.y) > 1e-6f) {
+                    const float base = (y + 0.5f - a.y) * dir.x;          // across = (x + 0.5 - a.x) * dir.y - base
+                    const float xa = a.x - 0.5f + (base - STAMP_REACH) / dir.y, xb = a.x - 0.5f + (base + STAMP_REACH) / dir.y;
+                    rx0 = std::max(x0, static_cast<int>(std::floor(std::min(xa, xb))) - 1);
+                    rx1 = std::min(x1, static_cast<int>(std::ceil(std::max(xa, xb))) + 1);
+                }
+                int fx0 = 0, fx1 = -1;
+                innerRunOfRow(a, dir, run.len, y, STAMP_INNER2, rx0, rx1, fx0, fx1);
+                onRow(run, y == y0, y, rx0, rx1, fx0, fx1);
+            }
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -190,89 +294,67 @@ namespace {
 // tests/test_sweep_lanes.cpp checks this bit for bit against the disc version (lane_stamp_matches_disc_stamps, and
 // lane_stamp_matches_disc_stamps_on_the_edge for cells right on the swath's edge).
 void stampLaneCoverage(const SweepLane& lane, const GridRect& area, std::vector<std::uint8_t>& covered) {
-    const float r = LANE_COVER_RADIUS, r2 = r * r;
-    constexpr float MARGIN = 0.1f;          // Allowance for float rounding (see above), far larger than it
-    const float reach = r + MARGIN;         // No sample is within r of a cell further than this from the line
-    const float reach2 = reach * reach;
-    // Cells within sqrt(inner2) of the line (and level with the run) are certainly covered (see the loop below)
-    const float inner2 = (r - MARGIN) * (r - MARGIN) - 0.25f * RAY_STEP * RAY_STEP;
     const int w = area.x1 - area.x0;
-    std::vector<Vec2> samples;   // Sample points of the current run (reused between runs)
-    for (size_t i = 0; i + 1 < lane.pts.size(); i += 2) {
-        const Vec2 a = lane.pts[i], b = lane.pts[i + 1];
-        const float len = std::sqrt(sqDist(a, b));
-        const int steps = std::max(1, static_cast<int>(std::ceil(len / RAY_STEP)));
-        // The run's sample points, worked out once with exactly the original expression
-        samples.resize(static_cast<size_t>(steps) + 1);
-        for (int s = 0; s <= steps; ++s) samples[s] = a + (b - a) * (static_cast<float>(s) / steps);
-
-        // A (near) zero-length run has no direction to project onto: stamp its samples as discs
-        if (len < 1e-3f) {
-            for (int s = 0; s <= steps; ++s) stampDisc(samples[s], area, covered);
-            continue;
+    forEachStampRow(lane, area, covered, [&](const StampRun& run, bool, int y, int rx0, int rx1, int fx0, int fx1) {
+        std::uint8_t* const row = covered.data() + static_cast<size_t>(y - area.y0) * w - area.x0;
+        // Middle of the swath in one go (2026-11-30): the cells of this row that are certainly covered are set with
+        // one fill instead of one test each. Only the cells either side of them go through the per-cell test.
+        if (fx1 >= fx0) std::fill(row + fx0, row + fx1 + 1, std::uint8_t{ 1 });
+        for (int x = rx0; x <= rx1; ++x) {
+            if (x == fx0 && fx1 >= fx0) { x = fx1; continue; }   // Already filled above
+            if (!row[x] && runSeesCell(run, x, y)) row[x] = 1;   // (Skips cells this or another lane covered)
         }
-        const Vec2 dir = (b - a) / len;                    // Unit vector along the run
-        const float samplesPerCell = steps / len;          // Sample index advance per cell along the run
-
-        // Cells whose centres could be within reach: the run's bounding box grown by `reach`, clipped to area
-        const int x0 = std::max(area.x0, static_cast<int>(std::floor(std::min(a.x, b.x) - reach)));
-        const int x1 = std::min(area.x1 - 1, static_cast<int>(std::floor(std::max(a.x, b.x) + reach)));
-        const int y0 = std::max(area.y0, static_cast<int>(std::floor(std::min(a.y, b.y) - reach)));
-        const int y1 = std::min(area.y1 - 1, static_cast<int>(std::floor(std::max(a.y, b.y) + reach)));
-        for (int y = y0; y <= y1; ++y) {
-            // On this row, only cells whose distance from the run's line could be within `reach` need looking at.
-            // That distance is linear in x, so they form one interval; work it out (one cell wider each side, so
-            // rounding here can't drop a cell: the exact per-cell test below still decides).
-            int rx0 = x0, rx1 = x1;
-            if (std::fabs(dir.y) > 1e-6f) {
-                const float base = (y + 0.5f - a.y) * dir.x;          // across = (x + 0.5 - a.x) * dir.y - base
-                const float xa = a.x - 0.5f + (base - reach) / dir.y, xb = a.x - 0.5f + (base + reach) / dir.y;
-                rx0 = std::max(x0, static_cast<int>(std::floor(std::min(xa, xb))) - 1);
-                rx1 = std::min(x1, static_cast<int>(std::ceil(std::max(xa, xb))) + 1);
-            }
-            std::uint8_t* const row = covered.data() + static_cast<size_t>(y - area.y0) * w - area.x0;
-
-            // Middle of the swath in one go (2026-11-30): the cells of this row that are certainly covered (see
-            // innerRunOfRow) are set with one fill instead of one test each. Only the cells either side of that
-            // run, near the swath's edges or past the run's ends, still go through the per-cell test below.
-            int fx0 = 0, fx1 = -1;   // Cells fx0..fx1 are filled (empty when fx1 < fx0)
-            innerRunOfRow(a, dir, len, y, inner2, rx0, rx1, fx0, fx1);
-            if (fx1 >= fx0) std::fill(row + fx0, row + fx1 + 1, std::uint8_t{ 1 });
-
-            for (int x = rx0; x <= rx1; ++x) {
-                if (x == fx0 && fx1 >= fx0) { x = fx1; continue; }   // Already filled above
-                std::uint8_t& cov = row[x];
-                if (cov) continue;                                     // Already covered (by this or another lane)
-                const Vec2 p(x + 0.5f, y + 0.5f), rel = p - a;
-                const float across = rel.x * dir.y - rel.y * dir.x;    // Signed distance from the run's line
-                const float acrossSq = across * across;
-                if (acrossSq > reach2) continue;                       // Out of reach of every sample
-                const float along = rel.x * dir.x + rel.y * dir.y;     // Distance along the run from a
-                // Well inside the swath: the nearest sample is at most half a step (RAY_STEP / 2) along from the
-                // cell's projection, so within sqrt(across^2 + (RAY_STEP / 2)^2) <= r - MARGIN of the cell, and
-                // the original float test certainly passes for it. Mark the cell without testing any sample.
-                if (acrossSq <= inner2 && along >= 0.0f && along <= len) { cov = 1; continue; }
-                // Near the swath's edge or past an end: the samples that could be within r are those within h
-                // of the projection (see the header), as an index range widened by one sample each side and
-                // clipped to the run's samples
-                const float h = std::sqrt(reach2 - acrossSq);
-                const float sLo = (along - h) * samplesPerCell, sHi = (along + h) * samplesPerCell;
-                if (sHi < -1.0f || sLo > steps + 1.0f) continue;       // Beyond either end, out of reach
-                const int lo = std::max(0, static_cast<int>(std::floor(sLo)) - 1);
-                const int hi = std::min(steps, static_cast<int>(std::ceil(sHi)) + 1);
-                // Try the sample nearest the projection first, then outwards (the order only affects how soon
-                // a hit stops the search, not whether there is one)
-                const int mid = std::clamp(static_cast<int>(std::floor(along * samplesPerCell + 0.5f)), lo, hi);
-                for (int k = 0; mid - k >= lo || mid + k <= hi; ++k) {
-                    if (mid - k >= lo && sqDist(p, samples[mid - k]) <= r2) { cov = 1; break; }
-                    if (k > 0 && mid + k <= hi && sqDist(p, samples[mid + k]) <= r2) { cov = 1; break; }
-                }
-            }
-        }
-    }
+    });
 }
 
-namespace {
+// ----------------------------------------------------------------------------
+// Coverage of the inner band by all the lanes, in two passes (2026-12-21)
+// ----------------------------------------------------------------------------
+// Stamps every lane into `covered`, like calling stampLaneCoverage for each, but only answers for inner-band cells
+// (zone == 1): those get exactly the same value. Other cells may be left at 0 although a lane passes near them;
+// the gap fill never looks at them (it reads `covered` only together with zone == 1).
+//
+// Why: neighbouring lanes are at most LANE_SPACING apart, closer than one swath, so the edge of one lane's swath
+// normally lies in the middle of the next lane's. Stamping lane by lane tested those edge cells one at a time
+// first and then filled over them with the next lane. Here
+//  - pass 1 fills the certain middle of every lane's swath, and notes the rows' edge stretches for later;
+//  - pass 2 goes back over the edge cells and runs the exact per-cell test only for band cells that no lane's
+//    middle covered: on straight stretches almost none, in bays the ones that matter.
+//
+// Exactness: a band cell ends up covered if it is in the middle of some lane's swath (certainly covered) or passes
+// runSeesCell for some lane, which is what stamping lane by lane gives too. Coverage is only ever added and no
+// test depends on the other cells, so the order of the work can't change the result.
+// ----------------------------------------------------------------------------
+void stampBandCoverage(const std::vector<SweepLane>& lanes, const std::vector<std::uint8_t>& zone, int W,
+                       const GridRect& area, std::vector<std::uint8_t>& covered) {
+    // One row of one run's swath, kept for pass 2 (meaning of the bounds: forEachStampRow)
+    struct EdgeRow { int run, y, rx0, rx1, fx0, fx1; };
+    std::vector<StampRun> runs;
+    std::vector<EdgeRow> rows;
+    const int w = area.x1 - area.x0;
+
+    // --- Pass 1: the certain middle of every swath ---
+    for (const SweepLane& lane : lanes) {
+        forEachStampRow(lane, area, covered, [&](const StampRun& run, bool newRun, int y, int rx0, int rx1, int fx0, int fx1) {
+            if (newRun) runs.push_back(run);
+            std::uint8_t* const row = covered.data() + static_cast<size_t>(y - area.y0) * w - area.x0;
+            if (fx1 >= fx0) std::fill(row + fx0, row + fx1 + 1, std::uint8_t{ 1 });
+            rows.push_back({ static_cast<int>(runs.size()) - 1, y, rx0, rx1, fx0, fx1 });
+        });
+    }
+
+    // --- Pass 2: the edges, only where the band is still unseen ---
+    for (const EdgeRow& e : rows) {
+        std::uint8_t* const row = covered.data() + static_cast<size_t>(e.y - area.y0) * w - area.x0;
+        const std::uint8_t* const zoneRow = zone.data() + static_cast<size_t>(e.y) * W;
+        const bool filled = e.fx1 >= e.fx0;
+        const int leftEnd = filled ? e.fx0 - 1 : e.rx1;   // No middle on this row: one stretch, rx0..rx1
+        for (int x = e.rx0; x <= leftEnd; ++x)
+            if (!row[x] && zoneRow[x] == 1 && runSeesCell(runs[e.run], x, e.y)) row[x] = 1;
+        if (!filled) continue;
+        for (int x = e.fx1 + 1; x <= e.rx1; ++x)
+            if (!row[x] && zoneRow[x] == 1 && runSeesCell(runs[e.run], x, e.y)) row[x] = 1;
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -382,7 +464,7 @@ int fillCoverageGaps(std::vector<SweepLane>& lanes, const DistanceTransform& per
     const int W = perimEdt.grid().width;   // Row length of the zone map
     const int w = area.x1 - area.x0, h = area.y1 - area.y0;
     std::vector<std::uint8_t> covered(static_cast<size_t>(w) * h, 0);
-    for (const SweepLane& l : lanes) stampLaneCoverage(l, area, covered);
+    stampBandCoverage(lanes, zone, W, area, covered);   // Right for band cells, the only ones looked at below
 
     constexpr int MAX_PASSES = 6;
     int added = 0;

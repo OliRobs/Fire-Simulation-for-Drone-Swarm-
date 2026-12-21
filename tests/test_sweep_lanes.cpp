@@ -579,6 +579,79 @@ TEST(gap_fill_word_scan_matches_byte_scan) {
     CHECK(fireCells > 0);   // The fires really leave gaps for the scan to find
 }
 
+// ----------------------------------------------------------------------------
+// The gap fill now stamps all lanes in two passes (stampBandCoverage, 2026-12-21): swath middles first, then only
+// the edge cells of the band still unseen. For every band cell (zone 1) the answer must be the one the original
+// disc-per-sample stamps give lane by lane, and no cell a lane does not see may be marked.
+//  - Random sets of lanes over a random zone map: overlapping, crossing and stand-alone swaths, several runs per
+//    lane, axis-aligned, zero-length and tiny runs, many clipped by an area at an odd offset in the grid.
+//  - The planner's own lanes and zones on each test fire.
+// ----------------------------------------------------------------------------
+namespace {
+    // Compares the two-pass stamp with the original stamps. wrong: band cells that differ, plus other cells marked
+    // although no lane sees them. seen / unseen: band cells of each kind, to show both really occur.
+    void compareBandCoverage(const std::vector<SweepLane>& lanes, const std::vector<std::uint8_t>& zone, int W,
+                             const GridRect& area, long long& wrong, long long& seen, long long& unseen) {
+        const int w = area.x1 - area.x0, h = area.y1 - area.y0;
+        std::vector<std::uint8_t> fast(static_cast<size_t>(w) * h, 0), original(fast);
+        stampBandCoverage(lanes, zone, W, area, fast);
+        for (const SweepLane& l : lanes) ref::stampLane(l, area, original);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const bool band = zone[static_cast<size_t>(area.y0 + y) * W + area.x0 + x] == 1;
+                const std::uint8_t f = fast[static_cast<size_t>(y) * w + x], o = original[static_cast<size_t>(y) * w + x];
+                if (band ? f != o : (f && !o)) ++wrong;
+                if (band) ++(o ? seen : unseen);
+            }
+        }
+    }
+}
+
+TEST(band_coverage_matches_disc_stamps) {
+    long long wrong = 0, seen = 0, unseen = 0;
+
+    // --- Random lanes on a random zone map ---
+    std::mt19937 rng(20261221);
+    constexpr int W = 260, H = 220;
+    const GridRect area{ 13, 9, 241, 207 };
+    std::uniform_real_distribution<float> px(0.0f, float(W)), py(0.0f, float(H)), len(0.0f, 90.0f);
+    std::uniform_real_distribution<float> ang(0.0f, 6.2831853f), gap(0.0f, 20.0f);
+    for (int trial = 0; trial < 150; ++trial) {
+        std::vector<std::uint8_t> zone(static_cast<size_t>(W) * H);
+        for (std::uint8_t& z : zone) z = static_cast<std::uint8_t>(rng() % 4 == 0 ? rng() % 4 : 1);   // Mostly band
+        std::vector<SweepLane> lanes(1 + trial % 30);
+        for (size_t k = 0; k < lanes.size(); ++k) {
+            Vec2 p(px(rng), py(rng));
+            const float th = k % 5 == 0 ? 1.5707963f * (rng() % 4) : ang(rng);   // Every 5th lane axis-aligned
+            const Vec2 dir(std::cos(th), std::sin(th));
+            for (size_t r = 0; r < 1 + k % 3; ++r) {
+                const float l = k % 7 == 6 ? 0.0f : (k % 11 == 10 ? 2e-3f : len(rng));   // Some zero-length, some tiny
+                lanes[k].pts.push_back(p);
+                p = p + dir * l;
+                lanes[k].pts.push_back(p);
+                p = p + dir * gap(rng);
+            }
+        }
+        compareBandCoverage(lanes, zone, W, area, wrong, seen, unseen);
+    }
+    CHECK(wrong == 0);
+    CHECK(seen > 0 && unseen > 0);
+
+    // --- The planner's own lanes on the test fires ---
+    long long fireWrong = 0, fireSeen = 0, fireUnseen = 0;
+    for (const auto& fire : exactnessFires()) {
+        SweepSetup s(fire);
+        const std::vector<SweepLane> lanes = layLanes(tracePerimeterLine(s.perim.distance()), s.perim.distance(),
+                                                      s.plan.zone);
+        compareBandCoverage(lanes, s.plan.zone, s.perim.distance().grid().width, s.plan.bounds,
+                            fireWrong, fireSeen, fireUnseen);
+    }
+    CHECK(fireWrong == 0);
+    CHECK(fireSeen > 0 && fireUnseen > 0);
+    std::printf("  (random lanes: %lld band cells seen, %lld unseen; test fires: %lld seen, %lld unseen; %lld differ)\n",
+                seen, unseen, fireSeen, fireUnseen, wrong + fireWrong);
+}
+
 // Original (pre-2026-11-22) ownership flood, kept word for word: seed every cell a lane run passes over, then
 // breadth-first through the band, bounds-testing every neighbour. The last stage of buildOwnerMap (band cells cut
 // off from every lane go to the nearest lane) is unchanged and left out here, so those cells stay -1.

@@ -36,6 +36,13 @@ std::vector<SweepLane> layLanes(const std::vector<std::vector<Vec2>>& loops, con
 // public so the tests can check it against the original disc-per-sample stamp.
 void stampLaneCoverage(const SweepLane& lane, const GridRect& area, std::vector<std::uint8_t>& covered);
 
+// The same for all the lanes at once, but right only for inner-band cells (zone == 1; W = the grid's row length):
+// other cells may stay 0 even though a lane sees them. Faster, because a swath's edge is only tested cell by cell
+// where no other lane covers it. This is what the gap fill uses; public so the tests can check it against
+// stampLaneCoverage.
+void stampBandCoverage(const std::vector<SweepLane>& lanes, const std::vector<std::uint8_t>& zone, int W,
+                       const GridRect& area, std::vector<std::uint8_t>& covered);
+
 int fillCoverageGaps(std::vector<SweepLane>& lanes, const DistanceTransform& perimEdt,
                      const std::vector<std::uint8_t>& zone, const GridRect& area);
 
