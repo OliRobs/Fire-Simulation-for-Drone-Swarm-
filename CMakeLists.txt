@@ -38,7 +38,8 @@ add_library(wf_core STATIC
   src/perimeter.cpp
   src/wind_solver.cpp
   src/wind_overlay.cpp
-  src/weather.cpp)
+  src/weather.cpp
+  src/survey_coverage.cpp)
 target_include_directories(wf_core PUBLIC src)
 wf_warnings(wf_core)
 
@@ -70,7 +71,8 @@ set(WF_TEST_FILES
   sweep_fleet
   mission
   grid
-  weather)
+  weather
+  survey_coverage)
 set(WF_TEST_SOURCES tests/test_main.cpp)
 foreach(name IN LISTS WF_TEST_FILES)
   list(APPEND WF_TEST_SOURCES tests/test_${name}.cpp)
@@ -93,6 +95,12 @@ set_tests_properties(slow PROPERTIES LABELS slow)
 add_executable(wf_bench tools/frame_bench.cpp)
 target_link_libraries(wf_bench PRIVATE wf_test_support)   # wf_core, plus the shared synthetic terrain
 wf_warnings(wf_bench)
+
+# --- Survey coverage report (tools/coverage_report.cpp): how much of each survey zone goes unseen too long ---
+# Headless; reads the simulation only (survey_coverage.h), so it never affects the benchmark checksum.
+add_executable(wf_coverage tools/coverage_report.cpp)
+target_link_libraries(wf_coverage PRIVATE wf_core)
+wf_warnings(wf_coverage)
 
 if(WF_BUILD_APP)
   # On Windows, SFML and GDAL are unpacked into plain folders rather than installed system-wide, so tell

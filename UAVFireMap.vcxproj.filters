@@ -78,6 +78,9 @@
     <ClCompile Include="src\weather.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="src\survey_coverage.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="src\wind_solver.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -153,6 +156,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\weather.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\survey_coverage.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\wind_solver.h">
