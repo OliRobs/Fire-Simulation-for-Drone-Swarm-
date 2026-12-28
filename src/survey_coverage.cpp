@@ -35,19 +35,29 @@ CoverageMonitor::CoverageMonitor(const GridSpec& grid, float sweepLimitS, float 
 // A cell's clock starts when it joins the zone, so ground that the perimeter has only just brought into the
 // survey is given a full limit's grace rather than counted late at once. A cell that stays in its zone keeps
 // its join time; one that leaves is reset, so if it comes back later its clock starts again then.
+//
+// Only the zone's old and new cells are visited (the previous plan's cell list and this plan's), never the
+// whole grid: a cell in neither list was outside the zone before and is outside it now, so its join time is
+// already NOT_IN_ZONE and would not change. That keeps a re-plan's extra cost at the zones' size (a few hundred
+// thousand cells) instead of two passes over the 1.2 million cells of the grid.
 void CoverageMonitor::planChanged(const MissionPlan& plan, double timeS) {
     requireGridSize(plan.zone, grid_, "CoverageMonitor plan zone");
     const float t = static_cast<float>(timeS);
-    updateJoined(sweep_, plan.zone, 1, t);
-    updateJoined(aco_, plan.zone, 2, t);
+    updateJoined(sweep_, plan.zone, 1, plan.bandCells, t);
+    updateJoined(aco_, plan.zone, 2, plan.outerCells, t);
 }
 
 void CoverageMonitor::updateJoined(ZoneRecord& rec, const std::vector<std::uint8_t>& zone, std::uint8_t code,
-                                   float t) {
-    for (size_t i = 0; i < zone.size(); ++i) {
-        if (zone[i] != code) rec.joined[i] = NOT_IN_ZONE;        // Not (or no longer) in this zone
-        else if (rec.joined[i] == NOT_IN_ZONE) rec.joined[i] = t; // Has just joined: its clock starts now
+                                   const std::vector<int>& cells, float t) {
+    // Cells that have left the zone since the last plan: forget their clock
+    for (const int i : rec.members) {
+        if (zone[static_cast<size_t>(i)] != code) rec.joined[static_cast<size_t>(i)] = NOT_IN_ZONE;
     }
+    // Cells in the zone now: those that have just joined start their clock
+    for (const int i : cells) {
+        if (rec.joined[static_cast<size_t>(i)] == NOT_IN_ZONE) rec.joined[static_cast<size_t>(i)] = t;
+    }
+    rec.members = cells;
 }
 
 // ----------------------------------------------------------------------------

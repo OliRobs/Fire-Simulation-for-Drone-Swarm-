@@ -75,12 +75,15 @@ private:
     struct ZoneRecord {
         std::vector<float> seen;     // Simulated seconds, NEVER_SEEN until a drone has seen the cell
         std::vector<float> joined;   // Simulated seconds, NOT_IN_ZONE while the cell is outside the zone
+        std::vector<int> members;    // The zone's cells at the last planChanged (the plan's cell list)
     };
     static constexpr float NEVER_SEEN = -1.0f;
     static constexpr float NOT_IN_ZONE = -1.0f;
 
-    // Brings one record's join times up to date with the plan's zone map (code 1 = band, 2 = outer zone)
-    void updateJoined(ZoneRecord& rec, const std::vector<std::uint8_t>& zone, std::uint8_t code, float t);
+    // Brings one record's join times up to date with the plan: `cells` is the zone's cell list (bandCells or
+    // outerCells) and `code` its value in the plan's zone map (1 = band, 2 = outer zone)
+    static void updateJoined(ZoneRecord& rec, const std::vector<std::uint8_t>& zone, std::uint8_t code,
+                             const std::vector<int>& cells, float t);
     // Counts the overdue cells of one zone
     static void countOverdue(const ZoneRecord& rec, const std::vector<int>& cells, float limitS, float t,
                              long& counted, long& overdue);
