@@ -40,6 +40,14 @@ pull request.
 wind mesh) on a synthetic ridge-and-valley map, and prints a checksum of every cell's solved wind. CI checks it
 against `tools/wind_checksum.txt` in the same way.
 
+**Survey coverage.** `./build/wf_coverage [frames] [--freeze <frame>] [--weather <file>]` (default 7200 frames,
+10 simulated hours) runs the benchmark's mission and reports, for each hour, the share of the sweep band and of
+the ACO zone that went unseen for longer than the 20-minute revisit limit, as measured from where the drones
+actually flew (`survey_coverage.h`). It also reports how often a re-plan turned a sweep drone back, how much of the
+ACO zone lies out of sensor range of the planned tour, and the closest approaches to the fire and between drones.
+`--freeze` stops the fire growing at that frame, so re-planning stops too. The app shows the same overdue shares
+in its title bar.
+
 Windows: CMake looks for SFML in `C:\SFML-2.6.1` and GDAL in `C:\gdal` (the same folders as
 `UAVFireMap.vcxproj`). If yours are elsewhere, point CMake at them:
 
@@ -395,6 +403,7 @@ The solve itself conserves mass in the finite-element sense everywhere.
 | voronoi, boustrophedon, aco | the three planning algorithms (boustrophedon: sweep lanes at right angles to the fire, gap fill, ownership map) |
 | mission_planner | zones, Voronoi regions (ACO points of interest), sweep lanes and sectors, fleet sizing, sector-to-drone matching, ACO tour |
 | drone, mission_controller | drone movement and safety; re-planning, re-routing blocked drones, route assignment; adds and retires drones |
+| survey_coverage | measures what the drones actually see: per cell, when a drone of each role last passed within sensor range, and the share of each zone unseen for longer than its revisit limit (read-only; shown in the title bar, reported by `wf_coverage`) |
 | renderer | all SFML drawing |
 | main.cpp | window, events, frame loop |
 

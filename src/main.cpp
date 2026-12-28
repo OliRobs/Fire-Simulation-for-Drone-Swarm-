@@ -13,6 +13,7 @@
 #include "perimeter.h"
 #include "raster_io.h"
 #include "renderer.h"
+#include "survey_coverage.h"
 #include "terrain.h"
 #include "weather.h"
 #include "wind_solver.h"
@@ -252,6 +253,10 @@ int main(int argc, char** argv) {
     MissionController mission(liveEdt, perimeter.distance(),
         Vec2(2.5f, grid.height - 2.5f)); // Base station location (bottom-left)
 
+    // Watches what the drones actually see (survey_coverage.h): the share of each survey zone unseen for longer
+    // than its revisit limit, shown in the title bar. It only reads the plan and the drones, so it changes nothing.
+    CoverageMonitor coverage(grid);
+
     bool ringDirty = true; // Flag indicating UI/Visual perimeter ring needs updating
     int lastTitleMinute = -1; // Simulated minute last shown in the window title
     float lastTitleZoom = 0.0f; // Zoom last shown in the window title
@@ -354,10 +359,13 @@ int main(int argc, char** argv) {
         mission.update();
 
         // Update mission graphics (routes, waypoints, no-fly bounds) if mission plan changed
+        const double simSeconds = sim.minutes() * 60.0;
         if (mission.takePlanChanged()) {
             renderer.setMissionVisuals(mission.plan(), mission.drones(), liveEdt);
+            coverage.planChanged(mission.plan(), simSeconds);   // Ground that joined a zone starts its clock now
             lastTitleMinute = -1;   // Refresh the title so the new drone counts show straight away
         }
+        coverage.recordFrame(mission.drones(), simSeconds);     // What each drone's sensor swept this frame
 
         // --- 3e. Render Frame ---
         renderer.draw(mission.plan(), mission.drones());
@@ -372,8 +380,13 @@ int main(int argc, char** argv) {
             std::snprintf(title, sizeof(title),
                           "Wildfire  t = %dh %02dm  zoom %.1fx  |  wheel zoom, right-drag pan, F fire, 0 reset, P V R W overlays",
                           simMinute / 60, simMinute % 60, renderer.zoom());
+            // Then the share of each zone unseen for longer than its limit (20 minutes), measured, not planned
+            const CoverageSample seen = coverage.measure(mission.plan(), simSeconds);
+            char overdue[96];
+            std::snprintf(overdue, sizeof(overdue), "  |  overdue: sweep %.1f %%  ACO %.1f %%",
+                          seen.sweepPercent(), seen.acoPercent());
             // Followed by the drone counts (and any over-limit warning) from the latest plan
-            renderer.window().setTitle(std::string(title) + renderer.fleetStatus());
+            renderer.window().setTitle(std::string(title) + overdue + renderer.fleetStatus());
         }
     }
 
